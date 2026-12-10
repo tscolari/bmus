@@ -99,10 +99,12 @@ const (
 	// maxPickBody caps each candidate's body; it halves while the context
 	// outgrows maxConsultContext (fitCampaignCandidates).
 	maxPickBody = 1 << 10
-	// maxPickLabel caps each label, and maxPickTightLabels is how many
-	// labels each candidate keeps in fitCampaignCandidates' tight pass.
-	maxPickLabel       = 50
-	maxPickTightLabels = 2
+	// maxPickLabel caps each label: GitHub allows 50 characters, up to
+	// 200 bytes. In fitCampaignCandidates' tight pass each candidate keeps
+	// maxPickTightLabels labels, each cut to maxPickTightLabel bytes.
+	maxPickLabel       = 200
+	maxPickTightLabels = 1
+	maxPickTightLabel  = 50
 )
 
 // campaignTriageKey, campaignStallKey and campaignLandKey are the raise
@@ -398,7 +400,8 @@ type CampaignPickContext struct {
 // are every ready issue in rank order. The first maxPickCandidates are
 // numbered from 1 and offered, and Omitted grows by the rest. Titles,
 // labels and bodies are made one line and cut, and the context is fitted
-// to maxConsultContext (fitCampaignCandidates). Raise it under
+// to maxConsultContext (fitCampaignCandidates), which can offer fewer
+// still; the question counts the candidates offered in the end. Raise it under
 // campaignPickKey(n) for the generation's nth pick.
 //
 // The question: "Pick up to 2 of 7 ready issues for campaign C-0001:
@@ -426,15 +429,15 @@ func campaignPickHail(c CampaignPickContext) (store.Hail, error) {
 		}
 		refs[cd.Ref] = true
 	}
-	offered := c.Candidates[:min(len(c.Candidates), maxPickCandidates)]
-	c.Omitted += len(c.Candidates) - len(offered)
+	all, omitted := len(c.Candidates), c.Omitted
+	offered := c.Candidates[:min(all, maxPickCandidates)]
 	inFlight := make([]CampaignInFlight, 0, len(c.InFlight))
 	for _, f := range c.InFlight {
 		f.Title = clip(oneLine(f.Title), maxCampaignTitle)
 		inFlight = append(inFlight, f)
 	}
-	raw, err := fitCampaignCandidates(offered, func(cs []CampaignCandidate, tight bool) ([]byte, error) {
-		c.Candidates, c.InFlight = cs, inFlight
+	raw, n, err := fitCampaignCandidates(offered, func(cs []CampaignCandidate, tight bool) ([]byte, error) {
+		c.Candidates, c.InFlight, c.Omitted = cs, inFlight, omitted+all-len(cs)
 		if tight {
 			c.InFlight = make([]CampaignInFlight, 0, len(inFlight))
 			for _, f := range inFlight {
@@ -447,14 +450,14 @@ func campaignPickHail(c CampaignPickContext) (store.Hail, error) {
 	if err != nil {
 		return store.Hail{}, err
 	}
-	k := min(c.Free, len(offered))
+	k := min(c.Free, n)
 	first := "the first " + strconv.Itoa(k)
 	if k == 1 {
 		first = "the first"
 	}
 	q := fmt.Sprintf("Pick up to %d of %d ready %s for campaign %s: answer pick to take %s as listed, "+
 		"none to take nothing now, or a JSON list of issue numbers, such as [3, 1].",
-		k, len(offered), plural(len(offered), "issue"), oneLine(c.Campaign), first)
+		k, n, plural(n, "issue"), oneLine(c.Campaign), first)
 	return store.Hail{Category: regs.CategoryCampaignPick, Question: q, Options: campaignPickOptions, Context: raw}, nil
 }
 
@@ -465,10 +468,12 @@ func campaignPickHail(c CampaignPickContext) (store.Hail, error) {
 // each body to one line cut to maxPickBody, halving the cap while the
 // context is too long. With empty bodies a tight pass (build's tight)
 // cuts each title to maxCampaignTightTitle and keeps the first
-// maxPickTightLabels labels, and build cuts its own titles. At most
-// maxPickCandidates candidates then always fit; what still doesn't is
-// encoded as it is.
-func fitCampaignCandidates(cs []CampaignCandidate, build func(cs []CampaignCandidate, tight bool) ([]byte, error)) ([]byte, error) {
+// maxPickTightLabels labels, each cut to maxPickTightLabel, and build
+// cuts its own titles. While the tight context is still too long, the
+// last candidate is left out, down to one; build counts what it leaves
+// out. It returns the context and how many candidates it offers; one
+// candidate that still doesn't fit is encoded as it is.
+func fitCampaignCandidates(cs []CampaignCandidate, build func(cs []CampaignCandidate, tight bool) ([]byte, error)) ([]byte, int, error) {
 	tight := false
 	for cut := maxPickBody; ; cut /= 2 {
 		out := make([]CampaignCandidate, 0, len(cs))
@@ -481,12 +486,22 @@ func fitCampaignCandidates(cs []CampaignCandidate, build func(cs []CampaignCandi
 			cd.Title, cd.Body = clip(oneLine(cd.Title), maxCampaignTitle), clip(oneLine(cd.Body), cut)
 			if tight {
 				cd.Title, cd.Labels = clip(cd.Title, maxCampaignTightTitle), cd.Labels[:min(len(cd.Labels), maxPickTightLabels)]
+				for j, l := range cd.Labels {
+					cd.Labels[j] = clip(l, maxPickTightLabel)
+				}
 			}
 			out = append(out, cd)
 		}
 		raw, err := build(out, tight)
-		if err != nil || len(raw) <= maxConsultContext || cut == 0 && tight {
-			return raw, err
+		if err != nil || len(raw) <= maxConsultContext {
+			return raw, len(out), err
+		}
+		if cut == 0 && tight {
+			for len(raw) > maxConsultContext && len(out) > 1 && err == nil {
+				out = out[:len(out)-1]
+				raw, err = build(out, true)
+			}
+			return raw, len(out), err
 		}
 		if cut == 0 {
 			tight, cut = true, 1 // one more pass at cut 0

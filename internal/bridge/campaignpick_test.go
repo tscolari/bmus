@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 	"testing"
@@ -82,7 +83,7 @@ func TestCampaignPickHail(t *testing.T) {
 	require.NotNil(t, c.InFlight)
 
 	for _, q := range []string{h.Question, one.Question} {
-		for _, bad := range []string{"\x1b", "‮", "delete", "force", "o/r#", "auth"} {
+		for _, bad := range []string{"\x1b", "\u202e", "delete", "force", "o/r#", "auth"} {
 			require.NotContains(t, q, bad)
 		}
 	}
@@ -112,40 +113,65 @@ func TestCampaignPickHail(t *testing.T) {
 // 50 candidates at the limits, in the characters JSON escapes longest
 // once text is one line, fit a consult whole beside ten tasks in flight;
 // a 51st is left out and counted, on top of what the caller omitted.
+// GitHub's longest refs and repo name with eleven tasks in flight fit
+// too. Longer refs leave the last candidates out until the context fits,
+// and the question counts the candidates offered.
 func TestCampaignPickFits(t *testing.T) {
 	t.Parallel()
 	var labels []string
 	for range 20 {
-		labels = append(labels, strings.Repeat(`"`, 100))
+		labels = append(labels, strings.Repeat(`"`, 300))
 	}
-	var cs []CampaignCandidate
-	for i := range 51 {
-		cs = append(cs, CampaignCandidate{Ref: "acme/a-long-repository-name#" + strconv.Itoa(10000+i),
-			Title: strings.Repeat(" ", 400), Labels: labels, Blocks: 99, Unreviewed: true,
-			Body: strings.Repeat(`"\`, 8<<10)})
+	pick := func(refBase, repo string, inFlightN int, title string) (store.Hail, CampaignPickContext) {
+		t.Helper()
+		var cs []CampaignCandidate
+		for i := range 51 {
+			cs = append(cs, CampaignCandidate{Ref: refBase + strconv.Itoa(10000+i), Title: title, Labels: labels, Blocks: 99,
+				Unreviewed: true, Body: strings.Repeat(`"\`, 8<<10)})
+		}
+		var inFlight []CampaignInFlight
+		for i := range inFlightN {
+			inFlight = append(inFlight, CampaignInFlight{Ref: refBase + strconv.Itoa(20000+i), Title: title,
+				State: "reviewing", Round: 3})
+		}
+		h, err := campaignPickHail(CampaignPickContext{Campaign: "C-0001", Repo: repo, Free: 10, Candidates: cs, Omitted: 4,
+			InFlight: inFlight, Waiting: 400})
+		require.NoError(t, err)
+		require.LessOrEqual(t, len(h.Context), maxConsultContext)
+		var c CampaignPickContext
+		require.NoError(t, json.Unmarshal(h.Context, &c))
+		require.Equal(t, 55, len(c.Candidates)+c.Omitted, "every candidate offered or counted")
+		require.Len(t, c.InFlight, inFlightN)
+		for i, cd := range c.Candidates {
+			require.Equal(t, refBase+strconv.Itoa(10000+i), cd.Ref, "rank order kept")
+			require.Empty(t, cd.Body)
+			require.LessOrEqual(t, len(cd.Title), maxCampaignTightTitle)
+			require.Len(t, cd.Labels, maxPickTightLabels)
+			require.LessOrEqual(t, len(cd.Labels[0]), maxPickTightLabel)
+		}
+		n := len(c.Candidates)
+		require.Contains(t, h.Question, fmt.Sprintf("Pick up to 10 of %d ready issues", n))
+		_, err = parseCampaignPick(fmt.Sprintf("[%d]", n+1), n, c.Free)
+		require.Error(t, err, "the answer is checked against the candidates offered")
+		return h, c
 	}
-	var inFlight []CampaignInFlight
-	for i := range 10 {
-		inFlight = append(inFlight, CampaignInFlight{Ref: "acme/a-long-repository-name#" + strconv.Itoa(20000+i),
-			Title: strings.Repeat(`\`, 4<<10), State: "reviewing", Round: 3})
+
+	for _, title := range []string{strings.Repeat("\u2028", 400), strings.Repeat(`"`, 1<<10)} {
+		_, c := pick("acme/a-long-repository-name#", "app", 10, title)
+		require.Len(t, c.Candidates, maxPickCandidates)
+		require.Equal(t, 5, c.Omitted)
+
+		// GitHub's longest owner and repo names, with eleven tasks in
+		// flight, still offer all 50.
+		owner, repo := strings.Repeat("o", 39), strings.Repeat("r", 100)
+		_, c = pick(owner+"/"+repo+"#", repo, 11, title)
+		require.Len(t, c.Candidates, maxPickCandidates)
+
+		// Refs longer than any tracker's leave the last candidates out.
+		_, c = pick(strings.Repeat("x", 1<<10)+"#", repo, 11, title)
+		require.Less(t, len(c.Candidates), maxPickCandidates)
+		require.Greater(t, len(c.Candidates), 10)
 	}
-	h, err := campaignPickHail(CampaignPickContext{Campaign: "C-0001", Repo: "app", Free: 10, Candidates: cs, Omitted: 4,
-		InFlight: inFlight, Waiting: 400})
-	require.NoError(t, err)
-	require.LessOrEqual(t, len(h.Context), maxConsultContext)
-	var c CampaignPickContext
-	require.NoError(t, json.Unmarshal(h.Context, &c))
-	require.Len(t, c.Candidates, maxPickCandidates)
-	require.Equal(t, 5, c.Omitted)
-	require.Equal(t, "acme/a-long-repository-name#10049", c.Candidates[49].Ref)
-	require.Contains(t, h.Question, "Pick up to 10 of 50 ready issues")
-	for _, cd := range c.Candidates {
-		require.Empty(t, cd.Body)
-		require.LessOrEqual(t, len(cd.Title), maxCampaignTightTitle)
-		require.Len(t, cd.Labels, maxPickTightLabels)
-		require.LessOrEqual(t, len(cd.Labels[0]), maxPickLabel)
-	}
-	require.Len(t, c.InFlight, 10)
 
 	// Plain 1 KiB bodies keep half of each.
 	var plain []CampaignCandidate
@@ -153,9 +179,10 @@ func TestCampaignPickFits(t *testing.T) {
 		plain = append(plain, CampaignCandidate{Ref: "o/r#" + strconv.Itoa(i+1), Title: "Add a thing",
 			Labels: []string{"backlog"}, Body: strings.Repeat("b", 1<<10)})
 	}
-	h, err = campaignPickHail(CampaignPickContext{Campaign: "C-0001", Repo: "app", Free: 2, Candidates: plain})
+	h, err := campaignPickHail(CampaignPickContext{Campaign: "C-0001", Repo: "app", Free: 2, Candidates: plain})
 	require.NoError(t, err)
 	require.LessOrEqual(t, len(h.Context), maxConsultContext)
+	var c CampaignPickContext
 	require.NoError(t, json.Unmarshal(h.Context, &c))
 	require.Equal(t, clip(strings.Repeat("b", 1<<10), 512), c.Candidates[0].Body)
 	require.Equal(t, "Add a thing", c.Candidates[0].Title)
@@ -458,4 +485,43 @@ func TestCampaignPickTimeoutDefault(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []int{1, 2}, picked)
 	require.Contains(t, stepNames(t, hd.d, "raiser/timeout"), "campaign-window")
+}
+
+// Command's pick of more issues than free slots goes to the captain with
+// the refusal: the hail stays open and decides nothing until the captain
+// answers, with no countermand window.
+func TestCampaignPickRefusedToCaptain(t *testing.T) {
+	t.Parallel()
+	b := newHolodeckBridge(t, commandScript(t,
+		map[string]any{"decision": "answer", "answer": "[1, 2, 3]", "rationale": "all three", "confidence": 0.9}))
+	b.registerExtra = registerRaiser
+	b.regs = defaultRegs(t)
+	b.consultTimeout = time.Minute
+	hd := b.start(t)
+	hd.addCommand(t)
+
+	ph, err := campaignPickHail(pickContext(2, candidates(5)))
+	require.NoError(t, err)
+	run := raiseCampaign(t, hd.d, "refused", raiserInputOf(ph, campaignPickKey(1)))
+
+	id := waitOpenHail(t, hd, regs.CategoryCampaignPick)
+	e := hd.waitLog(t, "hail "+id+" for the captain")
+	require.Equal(t, "hail "+id+" for the captain: Command's answer does not fit the hail: hail "+id+
+		": 3 issues named for 2 free slots; answer pick, none, or a JSON list of at most 2 issue numbers from 1 to 5, "+
+		"each named once", e.Text)
+	h := hd.hail(t, id)
+	require.Equal(t, store.HailOpen, h.Status)
+	require.Empty(t, h.Decision)
+	requirePending(t, hd.d, "raiser/refused")
+
+	require.ErrorContains(t, hd.d.AnswerHail(t.Context(), id, "[1, 2, 3]", nil), "3 issues named for 2 free slots")
+	require.NoError(t, hd.d.AnswerHail(t.Context(), id, "[4]", nil))
+	hails, err := run.GetResult(dbos.WithHandleTimeout(60 * time.Second))
+	require.NoError(t, err)
+	require.Equal(t, "[4]", hails[0].Decision)
+	require.Equal(t, comms.DecidedByCaptain, hails[0].DecidedBy)
+	require.Nil(t, hails[0].CountermandUntil)
+	require.NotContains(t, stepNames(t, hd.d, "raiser/refused"), "campaign-window")
+	require.Len(t, consults(t, b.stepLog), 1)
+	noMissions(t, hd.d)
 }
