@@ -177,7 +177,7 @@ func rpcCampaignBelay(ctx context.Context, d *Daemon, raw json.RawMessage) (any,
 // another campaign's open task on the repo lands on (checked in the
 // insert's transaction). Then the
 // campaign and its task are inserted in one transaction
-// (store.InsertCampaign) and campaign/<id> starts. A start that fails
+// (store.InsertCampaignWithTask) and campaign/<id> starts. A start that fails
 // leaves the campaign running, and the bridge's next startup starts it
 // (attachCampaigns).
 func (d *Daemon) runCampaign(ctx context.Context, a CampaignRunArgs) (CampaignView, error) {
@@ -317,14 +317,14 @@ func (d *Daemon) runCampaign(ctx context.Context, a CampaignRunArgs) (CampaignVi
 
 	c := store.Campaign{ID: id, Land: land, Repo: a.Repo, BaseRef: base, Division: a.Division, Assignee: a.Assignee,
 		ReviewDivision: reviewDivision, MaxRounds: maxRounds}
-	t := store.CampaignTask{Ref: ref, MaxRounds: maxRounds, Branch: branch}
+	t := store.CampaignTask{Ref: ref, MaxRounds: maxRounds, Branch: branch, Title: it.Title, PickedBy: store.PickedByRun}
 	entry, err := logEntry(store.LogKindCampaign, "", "", "campaign "+id+" started: "+CampaignRunText(c, t),
 		map[string]any{"repo": a.Repo, "base_ref": base, "division": a.Division, "assignee": a.Assignee,
 			"review_division": reviewDivision, "max_rounds": maxRounds, "land": land, "branch": branch})
 	if err != nil {
 		return CampaignView{}, err
 	}
-	err = d.store.InsertCampaign(ctx, c, t, entry)
+	err = d.store.InsertCampaignWithTask(ctx, c, t, entry)
 	var (
 		ote *store.OpenTaskError
 		bte *store.BranchTakenError

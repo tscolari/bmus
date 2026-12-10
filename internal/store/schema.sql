@@ -282,7 +282,14 @@ CREATE TABLE IF NOT EXISTS campaigns (
     review_division TEXT NOT NULL DEFAULT 'science',
     max_rounds      INTEGER NOT NULL DEFAULT 3,
     created_at      TIMESTAMP NOT NULL,
-    ended_at        TIMESTAMP
+    ended_at        TIMESTAMP,
+    -- Stage 4 (#203, spec/campaigns-stage-4-plan-2026-12-10.md section 1).
+    query           TEXT NOT NULL DEFAULT '',        -- JSON; '' for a campaign over refs
+    max_in_flight   INTEGER NOT NULL DEFAULT 2,      -- tasks holding or waiting for a slot, 1 to 10
+    pick            TEXT NOT NULL DEFAULT 'command', -- command or ranked
+    generation      INTEGER NOT NULL DEFAULT 1,      -- the campaign workflow running it
+    open_hail       TEXT NOT NULL DEFAULT '',        -- the open campaign_pick
+    intake          TEXT NOT NULL DEFAULT '{}'       -- the last pass's summary
 );
 
 -- A campaign's tasks, one per tracker item (#180).
@@ -291,7 +298,7 @@ CREATE TABLE IF NOT EXISTS campaign_tasks (
     ref          TEXT NOT NULL,                -- canonical tracker ref
     workflow_id  TEXT NOT NULL UNIQUE,         -- campaign/<id>/task/<ref>
     state        TEXT NOT NULL DEFAULT 'working',
-        -- working, reviewing, triage, fixing, landing, stalled, landed, dropped
+        -- working, reviewing, triage, fixing, landing, stalled, queued, landed, dropped
     round        INTEGER NOT NULL DEFAULT 1,
     max_rounds   INTEGER NOT NULL,             -- the campaign's, raised by a retry past it
     branch       TEXT NOT NULL,                -- where the land pushes
@@ -303,6 +310,11 @@ CREATE TABLE IF NOT EXISTS campaign_tasks (
     open_hail    TEXT NOT NULL DEFAULT '',
     why          TEXT NOT NULL DEFAULT '',     -- the stall's reason, or the land's error
     landed_at    TIMESTAMP,
+    -- Stage 4 (#203). SetTask never writes these.
+    title          TEXT NOT NULL DEFAULT '',  -- one line, 200 bytes, at insert
+    picked_by      TEXT NOT NULL DEFAULT '',  -- the pick hail's id, or run for the captain's refs
+    drop_requested TEXT NOT NULL DEFAULT '',  -- why, set by a discard (RequestTaskDrop)
+    created_at     TIMESTAMP,
     PRIMARY KEY (campaign_id, ref)
 );
 -- One open task per tracker item, across campaigns.

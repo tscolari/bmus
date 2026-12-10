@@ -301,6 +301,10 @@ var requiredColumns = []struct{ table, column, what string }{
 	{"orders", "kind", "the campaign orders (#180)"},
 	{"orders", "task", "the campaign orders (#180)"},
 	{"hails", "raise_key", "the campaign orders (#180)"},
+	// Stage 4's campaign columns (#203): a stage 3 campaign couldn't resume
+	// under the new workflow steps, so an older database is refused.
+	{"campaigns", "query", "the backlog campaigns (#203)"},
+	{"campaign_tasks", "drop_requested", "the backlog campaigns (#203)"},
 }
 
 // addColumn adds column to table unless it is already there. Two processes

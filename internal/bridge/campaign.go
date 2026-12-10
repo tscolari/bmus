@@ -61,8 +61,9 @@ const (
 	stallFailed        = "failed"
 )
 
-// campaignWorkflowID is campaign id's workflow id.
-func campaignWorkflowID(id string) string { return "campaign/" + id }
+// campaignWorkflowID is campaign id's workflow id: generation 1's, the
+// only one before the intake loop (store.CampaignWorkflowID).
+func campaignWorkflowID(id string) string { return store.CampaignWorkflowID(id, 1) }
 
 // CampaignInput is a campaign workflow's input.
 type CampaignInput struct {
