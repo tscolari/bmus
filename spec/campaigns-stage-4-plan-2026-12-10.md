@@ -24,9 +24,8 @@ Where the earlier plans have gone stale:
 - Section 4.8 has the campaign wake "on created issues". Only the findings workflow creates issues; anything filed by a person is seen at the next 15-minute pass.
 - `List` returns the newest items first, so `Limit` keeps the newest. That suits the findings triage's backlog and cuts the oldest issues from intake, which are the ones I'd rank first (section 3).
 - Stage 3's section 10 says the task workflow is unchanged in stage 4. Three things change it: a discarded issue drops it, a retry after a stall waits for a slot, and its end goes to the campaign's current generation (section 8).
-- Stage 3's sections 5 ("Splits and reorders") and 10 put breakdowns in stage 4. Section 6 of the campaigns plan doesn't list them for stage 4, and I'd leave them out (open question 4).
+- Stage 3's sections 5 ("Splits and reorders") and 10 put breakdowns in stage 4. Section 6 of the campaigns plan doesn't list them for stage 4, and I'd leave them out (decision 4).
 - The console's drop prompt says the campaign ends with the task (`dropPrompt`, #187's note).
-- Stage 3 decided no migration (its decision 1). `addedColumns` covers this stage's columns, which all take constant defaults (section 1).
 
 ## Approach
 
@@ -37,7 +36,7 @@ Where the earlier plans have gone stale:
 ```sql
 query         TEXT NOT NULL DEFAULT '',     -- JSON, section 2
 max_in_flight INTEGER NOT NULL DEFAULT 2,
-pick          TEXT NOT NULL DEFAULT 'command', -- command or ranked (open question 2)
+pick          TEXT NOT NULL DEFAULT 'command', -- command or ranked (decision 2)
 generation    INTEGER NOT NULL DEFAULT 1,
 open_hail     TEXT NOT NULL DEFAULT '',     -- the open campaign_pick
 intake        TEXT NOT NULL DEFAULT '{}'    -- the last pass's summary, section 6
@@ -54,7 +53,7 @@ created_at     TIMESTAMP
 
 `queued` joins the task states: a retry waiting for a slot (section 4). `SetTask` keeps writing only the columns it writes today, so a discard's `drop_requested` survives the task's next write.
 
-All of these go into `schema.sql` and `addedColumns`. A stage 3 database opens with its campaigns. Its open campaigns can't resume, as section 7 explains, and startup refuses to run while one is open (open question 1).
+All of these go into `schema.sql`, with `requiredColumns` entries for `campaigns.query` and `campaign_tasks.drop_requested` that refuse an older database with the message to start a fresh one (decision 1). Nobody keeps a bmus database worth migrating yet, and an open stage 3 campaign couldn't resume under the new steps anyway (section 7).
 
 ### 2. The query
 
@@ -83,7 +82,7 @@ So open, queued, stalled, landed and dropped tasks all leave their issue out. A 
 
 A blocker counts wherever it is: inside or outside the query, in this campaign's landed task, or in another repository. Until stage 5, a dependent waits until every blocker closes. An issue with nil `BlockedBy` is ready, and the pass logs once per ref "o/r#12: the tracker keeps no dependency data; taken as unblocked". A cycle, or a blocker nobody will close, waits forever; `campaign show` lists waiting issues with their open blockers so the captain sees it.
 
-Issues labelled `bmus:unreviewed` are ready, as section 4.6 of the campaigns plan wants, and carry `unreviewed: true` in the pick's context (open question 3). A discard then drops the task (section 9).
+Issues labelled `bmus:unreviewed` are ready, as section 4.6 of the campaigns plan wants, and carry `unreviewed: true` in the pick's context (decision 3). A discard then drops the task (section 9).
 
 Candidates are ranked: first by how many waiting issues of this listing each one blocks, most first, then oldest first (the listing reversed). A refs campaign keeps the captain's order.
 
@@ -134,7 +133,7 @@ The store counts slots in the transaction that takes one:
 1. `intake` reads the campaign row, its tasks and the tracker, and returns what the pass acts on (`Daemon.campaignIntake`): the state, the holding, queued and stalled counts, the queued refs, the ranked candidates, `omitted`, the waiting issues with their blockers, whether the campaign is drained, and a tracker error if any. It writes the summary to `campaigns.intake` for `show` and the console (`store.SetCampaignIntake`). A row whose generation is past the input's returns `Stale`, and the workflow returns at once: a newer generation runs.
 2. A tracker error (`ErrRateLimited`, a timeout, an unknown milestone) skips intake for the pass. The pass logs "campaign C-0001 intake skipped: <error>" when the error's text differs from the last one it logged, and logs "campaign C-0001 intake resumed" when a pass reads the tracker again.
 3. Belaying stops intake: no pick, no start, and the loop waits for each open task to end (`awaitTask`, unchanged), then runs `campaign-end`.
-4. Drained ends the campaign: no task that hasn't landed or been dropped, no ready candidate and no waiting issue. `campaign-end` logs "campaign C-0001 ended: drained; landed 5, dropped 1". A campaign started with `--watch` never drains and runs until belayed (open question 5).
+4. Drained ends the campaign: no task that hasn't landed or been dropped, no ready candidate and no waiting issue. `campaign-end` logs "campaign C-0001 ended: drained; landed 5, dropped 1". A campaign started with `--watch` never drains and runs until belayed (decision 5).
 5. Free slots go to queued tasks first, oldest first, with one wake each on `task-orders` (`wake-queued`).
 6. Any free slot left goes to candidates: the first ones in order for a refs campaign, a pick for a query campaign (section 5), or the first in rank order for `pick: ranked`.
 7. `start-task`, one step per issue, re-reads the issue with `Get` and skips it with a log when it closed, gained an open blocker, or entered another campaign's open task since the intake. It builds the branch (`campaignBranch`, unchanged) and checks the remote (`remoteBranch`). It inserts the task under the slot check (`store.InsertTask`) with "campaign C-0001 picked o/r#12 on H-0031 (Command): <title>", or "started o/r#12" for a refs campaign. Then the workflow starts `campaign/<id>/task/<ref>` as a child. A branch already on the remote, or one another open task holds, inserts the task as `dropped` with that reason, which leaves the ref out from then on; `ErrNoSlot` and `OpenTaskError` skip it for this pass.
@@ -157,7 +156,7 @@ Startup starts each open campaign's current generation (`attachCampaigns` with `
 
 The belay closes the open pick hail of the current generation (section 10). A generation raising a pick just after the belay read the row checks the campaign after the raise and closes it, as the task does (`closeIfBelayed`).
 
-Stage 3's campaign workflow recorded `campaign-tasks`, `check-task` and `campaign-end`; the new loop starts with `intake`. A stage 3 campaign recovered by this code fails with `ErrorCodeUnexpectedStep`, and its tasks would too, because section 8 adds steps to them. Hence the startup refusal of section 1: "campaign C-0001 was started by an earlier bmus and can't resume; belay it with that version, or delete bridge.db" (open question 1).
+Stage 3's campaign workflow recorded `campaign-tasks`, `check-task` and `campaign-end`; the new loop starts with `intake`. A stage 3 campaign recovered by this code would fail with `ErrorCodeUnexpectedStep`, and its tasks would too, because section 8 adds steps to them. The database refusal of section 1 means no such campaign reaches this code.
 
 ### 8. The task workflow
 
@@ -218,7 +217,7 @@ The panel is new UI and needs screenshots for the captain's approval before it m
 
 **Stage 5.** The ready filter's blocker rule is one function (`readyOf`), and stacking changes it to "every blocker closed but at most one, whose task has landed". A stacked task's first order starts from `order:<head>` of that blocker: stage 1's bases take it, and the task row gains a round 1 base in place of the campaign's. The discard's sweep gains closing the task's pull request. `land` dispatches on `campaigns.land`, untouched here. Nothing in the intake loop depends on the land mode.
 
-**Breakdowns.** Out of this stage (open question 4). Today an implementer who finds the issue too big can file findings with `blocked_by`, and the captain drops the task on its stall.
+**Breakdowns.** Out of this stage (decision 4). Today an implementer who finds the issue too big can file findings with `blocked_by`, and the captain drops the task on its stall.
 
 **Budgets.** Picks cost consults outside every order budget, as triage does. The intake summary counts picks raised, and `campaign-end` logs the total ("12 picks"), so the captain can see what a campaign spent on them.
 
@@ -236,7 +235,7 @@ The panel is new UI and needs screenshots for the captain's approval before it m
 
 ### 15. Ordering
 
-1. Schema and store (section 1): the columns, `queued`, `InsertTask` and `TakeTaskSlot` with their slot counts, `RequestTaskDrop`, `NextCampaignGeneration`, `SetCampaignIntake`, `CampaignWorkflowID`, `InsertCampaign` without its task, the startup refusal.
+1. Schema and store (section 1): the columns and their `requiredColumns` entries, `queued`, `InsertTask` and `TakeTaskSlot` with their slot counts, `RequestTaskDrop`, `NextCampaignGeneration`, `SetCampaignIntake`, `CampaignWorkflowID`, `InsertCampaign` without its task.
 2. In parallel with 1: `campaign_pick` (section 5): the category, `CampaignPickContext`, the builder and its fitting, `parseCampaignPick`, `checkCampaignAnswer`, classify, the default `regs.yaml` comment.
 3. The ready filter and ranking as pure functions over items and task rows (`readyOf`, section 3), with the query's JSON.
 4. The intake loop and generations (sections 6 and 7), `notifyCampaign`, `wakeCampaigns` from the findings workflow.
@@ -248,7 +247,7 @@ The panel is new UI and needs screenshots for the captain's approval before it m
 ## Verification
 
 1. `go build ./... && go vet ./... && go test ./...`; `cd combadge && npm run build && npm test`; `cd web && npm test && npm run e2e`.
-2. Store: a stage 3 database opens with its rows and the new columns' defaults, and startup refuses while one of its campaigns is open, naming it. `InsertTask` refuses past the limit counting queued tasks; `TakeTaskSlot` counts holding tasks only and queues otherwise; two queued tasks racing for one slot get one. `RequestTaskDrop` leaves landed and dropped tasks alone and writes once. `SetTask` leaves `drop_requested` as it was. `NextCampaignGeneration` moves once.
+2. Store: a database made from stage 3's `schema.sql` is refused with the fresh-database message. `InsertTask` refuses past the limit counting queued tasks; `TakeTaskSlot` counts holding tasks only and queues otherwise; two queued tasks racing for one slot get one. `RequestTaskDrop` leaves landed and dropped tasks alone and writes once. `SetTask` leaves `drop_requested` as it was. `NextCampaignGeneration` moves once.
 3. Ready filter, as table tests: closed, open in this campaign in each state, open in another campaign (left out of a query, waiting in a refs campaign), blockers open inside and outside the query and in another repository, nil `BlockedBy` logged once, `bmus:unreviewed` ready and flagged, a cycle waiting, ranking by blocks and then age, a refs campaign's order, the 500-item note.
 4. Pick hail: the question holds no ref or title; contexts of 50 candidates with 1 KiB bodies in the characters JSON escapes longest fit 32 KiB, and a 51st is omitted; `parseCampaignPick` takes `pick`, `none`, `[3,1]` and a fenced list, and refuses a number out of range, a repeat, more than `free`, `1.0`, `"1"` and an object; the normal form and option; a ref fitting `delete|destroy|force` in a title leaves the pick with Command.
 5. Intake, on fake beams with the fake tracker: an empty pick raises nothing on an unchanged offer and raises again when an issue is filed; Command's pick acts only after an 8s window, and a captain's countermand inside it is acted on; a pick naming an issue closed meanwhile skips it with a log; a branch already on the remote inserts the task dropped; `ErrRateLimited` logs once, skips the pass, and logs the resumption; a drained query campaign ends, and `--watch` keeps one running; a refs campaign starts its refs in order with no hail.
@@ -259,14 +258,16 @@ The panel is new UI and needs screenshots for the captain's approval before it m
 10. Exit test (holodeck, fake tracker, a bare repository as app's registered remote, default `regs.yaml` with `countermand_window: 0`, standing orders on). Issues #1 to #6, with #5 blocked by #1 and #6 blocked by #2. Sorell and kirk work in eng's pool, tuvok reviews in science. Command's holodeck answers every pick with `pick`, which takes #1 and #2 first: each blocks a waiting issue. `bmus campaign run --repo app --division eng --label backlog --max-in-flight 2`. While #1's review runs, an order outside the campaign, on a crew member of ops with its own script (`crewHolodeck`), files one finding labelled `backlog`, and its findings workflow wakes the campaign. The test answers each land hail `land` and closes the landed issue on the fake tracker, as a merge would. A store hook records the holding count after every task write, and the test checks it never passes 2. Neither #5 nor #6 has a task row before its blocker's issue closed. The finding, filed as #7 with `bmus:unreviewed`, is picked in a later pick. All seven tasks land and the campaign ends drained.
 11. Manual, once: a scratch GitHub repository with five issues under a label, two blocked through GitHub's dependencies, sdk harness, three crew members; Command picks, the captain lands each branch and closes its issue, and the dependents start after.
 
-## Open questions
+## Decisions
 
-1. **Stage 3 campaigns at upgrade.** I'd add the columns through `addedColumns` and refuse to start while a stage 3 campaign is open, telling the captain to belay it with the earlier binary. Replaying its workflows can't work (section 7), and refusing the whole database would throw away finished campaigns for no gain.
-2. **A pick mode without Command.** I'd add `--pick ranked`: the bridge starts ready issues in rank order with no hail and no consult. It suits a well-groomed backlog, costs nothing, and gives tests a deterministic path. `command` stays the default.
-3. **Unreviewed issues.** I'd pick them, flagged in the context, as the campaigns plan wants: `tracker_review` has no timeout, and skipping them would leave the crew's findings out of every campaign until the captain answers. A `--reviewed-only` flag can come later if picks of noise show up.
-4. **Breakdowns.** I'd leave them out of stage 4. A breakdown would file sub-issues with blockers and drop or park the task, which is a third tracker write path with its own review. Section 6 of the campaigns plan doesn't list it for stage 4, and the findings path already covers the common case.
-5. **When a query campaign ends.** I'd end it when drained, with `--watch` to keep it polling until belayed. A drained campaign that keeps listing the tracker every 15 minutes spends API calls on nothing, and the captain can start another.
-6. **Stalled tasks and slots.** I'd free the slot on a stall and queue the retry, as section 4.5 of the campaigns plan says. Keeping the slot would stop intake while the captain thinks, which is simpler and arguably the safer default; it changes one line in each slot count.
+The captain settled the open questions on 2026-12-10:
+
+1. **No migration.** Nobody runs bmus on a database worth keeping, so an older database is refused and the captain starts a fresh one (section 1).
+2. **`--pick ranked`** joins `command`, which stays the default: the bridge starts ready issues in rank order with no hail and no consult.
+3. **Unreviewed issues are picked**, flagged `unreviewed` in the pick's context. A discard drops the task (section 9).
+4. **Breakdowns stay out of stage 4.**
+5. **A query campaign ends when drained**, and `--watch` keeps it running until belayed.
+6. **A stall frees its slot** and its retry queues for one (section 4).
 
 ## Assumptions
 
