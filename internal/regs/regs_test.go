@@ -763,6 +763,7 @@ func TestFixedToCaptain(t *testing.T) {
 	require.Empty(t, CaptainFixed("findings_triage"))
 	require.Empty(t, CaptainFixed(CategoryCampaignTriage))
 	require.Empty(t, CaptainFixed(CategoryCampaignStalled))
+	require.Empty(t, CaptainFixed(CategoryCampaignPick))
 }
 
 // The default lists what #148 requires under captain_only.
@@ -788,9 +789,10 @@ func TestDefaultCaptainOnly(t *testing.T) {
 	// order_reorder (#183).
 	require.Equal(t, `category "order_reorder"`, got[7])
 	require.Equal(t, `category "campaign_stalled"`, got[8])
-	// campaign_triage goes to Command unless listed, and campaign_land is
-	// fixed to the captain anyway.
+	// campaign_triage and campaign_pick go to Command unless listed, and
+	// campaign_land is fixed to the captain anyway.
 	require.NotContains(t, got, `category "campaign_triage"`)
+	require.NotContains(t, got, `category "campaign_pick"`)
 	require.NotContains(t, got, `category "campaign_land"`)
 	// No code raises tracker_create, and findings_triage listed here would
 	// turn triage off (#152).
