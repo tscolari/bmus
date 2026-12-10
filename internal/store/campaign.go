@@ -591,7 +591,7 @@ func taskTitle(title string) string {
 	for cut > 0 && !utf8.RuneStart(title[cut]) {
 		cut--
 	}
-	return title[:cut]
+	return strings.TrimRight(title[:cut], " ")
 }
 
 // logField is a field logCampaign adds to an entry's payload.
