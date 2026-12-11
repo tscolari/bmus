@@ -1,6 +1,8 @@
 package bridge
 
 import (
+	"cmp"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -56,6 +58,12 @@ type campaignOpts struct {
 	noCampaign bool
 	// stepHook is the bridge's taskStepHook.
 	stepHook func(d *Daemon, step string)
+	// passes is the bridge's campaignPasses, one generation's worth when
+	// 0; recheck replaces the rig's 300ms taskRecheck; campaignHook is
+	// the bridge's campaignStepHook (#206).
+	passes       int
+	recheck      time.Duration
+	campaignHook func(ctx context.Context, step string)
 }
 
 const testCampaign = "C-0001"
@@ -109,7 +117,11 @@ func newCampaignRig(t *testing.T, o campaignOpts) *campaignRig {
 	g.cfg.taskRecheck = 300 * time.Millisecond
 	g.cfg.landBackoff = 10 * time.Millisecond
 	g.cfg.taskStepHook = o.stepHook
-	g.cfg.campaignPasses = 1 << 20 // one generation: result reads generation 1's
+	g.cfg.campaignPasses = cmp.Or(o.passes, 1<<20) // one generation by default: result reads generation 1's
+	g.cfg.campaignStepHook = o.campaignHook
+	if o.recheck > 0 {
+		g.cfg.taskRecheck = o.recheck
+	}
 	g.cfg.trackerRetries = []dbos.StepOption{dbos.WithStepMaxRetries(2), dbos.WithStepBaseInterval(10 * time.Millisecond),
 		dbos.WithStepMaxInterval(50 * time.Millisecond)}
 	if o.regs != nil {
