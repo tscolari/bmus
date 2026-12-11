@@ -63,6 +63,9 @@ func TestCampaignQueryRefused(t *testing.T) {
 		{"empty label", `{"labels":[""]}`, "empty label"},
 		{"blank milestone", `{"milestone":" "}`, "blank milestone"},
 		{"blank parent", `{"parent":" ","labels":["a"]}`, "blank parent"},
+		{"spaced label", `{"labels":["auth "]}`, `label "auth " has leading or trailing space`},
+		{"spaced milestone", `{"milestone":" v2"}`, `milestone " v2" has leading or trailing space`},
+		{"spaced parent", `{"parent":"#40\n"}`, `has leading or trailing space`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := ParseCampaignQuery(tc.json)
@@ -79,7 +82,7 @@ func TestCampaignQueryCanonical(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, CampaignQuery{Refs: []string{"#3", "#1"}}, q, "canonical, in the captain's order")
 
-	q, err = CampaignQuery{Labels: []string{"auth"}, Parent: " #40"}.Canonical(f.Canon)
+	q, err = CampaignQuery{Labels: []string{"auth"}, Parent: "#40"}.Canonical(f.Canon)
 	require.NoError(t, err)
 	assert.Equal(t, CampaignQuery{Labels: []string{"auth"}, Parent: "#40"}, q)
 
@@ -123,6 +126,16 @@ func open(n int, deps ...string) tracker.Item {
 		bl = deps
 	}
 	return tracker.Item{Ref: fmt.Sprintf("o/r#%d", n), Title: fmt.Sprintf("issue %d", n), State: tracker.StateOpen, BlockedBy: bl}
+}
+
+// canonOR is a tracker serving o/r: refs o/r#<n>, in any letter case,
+// written in lower case.
+func canonOR(ref string) (string, error) {
+	n, ok := strings.CutPrefix(strings.ToLower(ref), "o/r#")
+	if !ok || n == "" || strings.Trim(n, "0123456789") != "" {
+		return "", fmt.Errorf("%w: %q is not in o/r", tracker.ErrBadRef, ref)
+	}
+	return "o/r#" + n, nil
 }
 
 // newestFirst is items as List returns them without a parent: the
@@ -184,6 +197,9 @@ func TestReadyOf(t *testing.T) {
 		it.State = tracker.StateClosed
 		it.BlockedBy = nil
 		return it
+	}
+	foreign := func(ref string) tracker.Item {
+		return tracker.Item{Ref: ref, State: tracker.StateOpen, BlockedBy: []string{}}
 	}
 	unreviewed := func(it tracker.Item, label string) tracker.Item {
 		it.Labels = []string{"backlog", label}
@@ -257,9 +273,21 @@ func TestReadyOf(t *testing.T) {
 		{name: "a parent's order breaks ties", q: CampaignQuery{Parent: "o/r#40"},
 			items: []tracker.Item{open(3), open(1), open(2), open(4, "o/r#2")},
 			want:  sorted{ready: []string{"o/r#2 blocks 1", "o/r#3 blocks 0", "o/r#1 blocks 0"}, waiting: []string{"o/r#4 on [o/r#2]"}}},
-		{name: "refs campaign keeps the captain's order", q: refs(5, 1, 3, 2),
+		{name: "refs campaign keeps the captain's order", q: refs(5, 1, 3, 4, 2),
 			items: []tracker.Item{open(5), open(1), open(3), open(2), open(4, "o/r#3")},
 			want:  sorted{ready: []string{"o/r#5 blocks 0", "o/r#1 blocks 0", "o/r#3 blocks 1", "o/r#2 blocks 0"}, waiting: []string{"o/r#4 on [o/r#3]"}}},
+		{name: "a parent's sub-issue in another repository is out", q: CampaignQuery{Parent: "o/r#40"},
+			items: []tracker.Item{open(1), foreign("x/y#7"), open(2, "x/y#7")},
+			want:  sorted{ready: []string{"o/r#1 blocks 0"}, waiting: []string{"o/r#2 on [x/y#7]"}, out: []string{"x/y#7 foreign"}}},
+		{name: "a ref the tracker writes otherwise is out", q: query, items: newestFirst(open(1), foreign("O/R#2")),
+			want: sorted{ready: []string{"o/r#1 blocks 0"}, out: []string{"O/R#2 foreign"}}},
+		{name: "a refs campaign's issue transferred away is out", q: refs(3, 1), items: []tracker.Item{foreign("x/y#9"), open(1)},
+			want: sorted{ready: []string{"o/r#1 blocks 0"}, out: []string{"x/y#9 foreign"}}},
+		{name: "a refs campaign's issue it didn't name is out", q: refs(1), items: []tracker.Item{open(1), open(2)},
+			want: sorted{ready: []string{"o/r#1 blocks 0"}, out: []string{"o/r#2 unnamed"}}},
+		{name: "a refs campaign orders by its refs, not the items", q: refs(3, 1, 2),
+			items: []tracker.Item{open(1), open(2), open(3)},
+			want:  sorted{ready: []string{"o/r#3 blocks 0", "o/r#1 blocks 0", "o/r#2 blocks 0"}}},
 		{name: "a ref listed twice counts once", q: query, items: []tracker.Item{open(2), open(1), open(2)},
 			want: sorted{ready: []string{"o/r#1 blocks 0", "o/r#2 blocks 0"}}},
 		{name: "empty", q: query, want: sorted{}},
@@ -275,7 +303,7 @@ func TestReadyOf(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, sortOf(readyOf(tc.q, tc.items, tc.tasks, tc.elsewhere)))
+			assert.Equal(t, tc.want, sortOf(readyOf(tc.q, canonOR, tc.items, tc.tasks, tc.elsewhere)))
 		})
 	}
 }
@@ -286,7 +314,7 @@ func TestReadyOfPureAndCandidate(t *testing.T) {
 	it.Body = "body"
 	w := open(2, "o/r#1")
 	items := []tracker.Item{w, it}
-	r := readyOf(CampaignQuery{Labels: []string{"backlog"}}, items, nil, nil)
+	r := readyOf(CampaignQuery{Labels: []string{"backlog"}}, canonOR, items, nil, nil)
 	require.Len(t, r.Ready, 1)
 	assert.Equal(t, CampaignCandidate{Ref: "o/r#1", Title: "issue 1", Labels: []string{"backlog", labelUnreviewed}, Blocks: 1,
 		Unreviewed: true, Body: "body"}, r.Ready[0].candidate())

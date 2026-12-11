@@ -62,7 +62,8 @@ func (q CampaignQuery) hasFilter() bool {
 // tracker: refs together with a query field or all_open; neither refs nor
 // a query; all_open together with a label, milestone or parent; an empty
 // or repeated ref; an empty label or one starting bmus: (in any case, the
-// bridge's own labels); a blank milestone or parent.
+// bridge's own labels); a blank milestone or parent; a label, milestone
+// or parent with leading or trailing space.
 func (q CampaignQuery) Check() error {
 	if q.IsRefs() {
 		if q.hasFilter() || q.AllOpen {
@@ -93,6 +94,9 @@ func (q CampaignQuery) Check() error {
 		if strings.TrimSpace(l) == "" {
 			return errors.New("empty label")
 		}
+		if strings.TrimSpace(l) != l {
+			return fmt.Errorf("label %q has leading or trailing space", l)
+		}
 		if comms.ReservedLabel(l) {
 			return fmt.Errorf("label %q is the bridge's: labels starting with %s are refused", l, comms.ReservedLabelPrefix)
 		}
@@ -100,8 +104,14 @@ func (q CampaignQuery) Check() error {
 	if q.Milestone != "" && strings.TrimSpace(q.Milestone) == "" {
 		return errors.New("blank milestone")
 	}
+	if strings.TrimSpace(q.Milestone) != q.Milestone {
+		return fmt.Errorf("milestone %q has leading or trailing space", q.Milestone)
+	}
 	if q.Parent != "" && strings.TrimSpace(q.Parent) == "" {
 		return errors.New("blank parent")
+	}
+	if strings.TrimSpace(q.Parent) != q.Parent {
+		return fmt.Errorf("parent %q has leading or trailing space", q.Parent)
 	}
 	return nil
 }
@@ -201,6 +211,13 @@ const (
 	// outElsewhere: another campaign's open task holds the issue, in a
 	// query campaign.
 	outElsewhere = "elsewhere"
+	// outForeign: the issue is outside the repository the tracker serves
+	// (Canon refuses its ref or writes it otherwise), such as a parent's
+	// sub-issue in another repository or a ref transferred away.
+	outForeign = "foreign"
+	// outUnnamed: a refs campaign read an issue that isn't one of its
+	// refs.
+	outUnnamed = "unnamed"
 )
 
 // readyIssue is an issue a pass may start: Blocks counts the waiting
@@ -228,8 +245,8 @@ type waitingIssue struct {
 	HeldBy   string
 }
 
-// outIssue is an issue a pass leaves out, with why (outClosed, outTask or
-// outElsewhere). Task is this campaign's task's state for outTask, and
+// outIssue is an issue a pass leaves out, with why (outClosed, outTask,
+// outElsewhere, outForeign or outUnnamed). Task is this campaign's task's state for outTask, and
 // Campaign the other campaign for outElsewhere.
 type outIssue struct {
 	Ref      string
@@ -254,11 +271,13 @@ type readyIssues struct {
 // readyOf sorts the issues a pass read (#205, stage 4 plan section 3).
 // items are the tracker's: a query campaign's listing, newest first or
 // in a parent's order, or a refs campaign's issues read with Get in the
-// captain's order. tasks are this campaign's task rows in every state,
-// and elsewhere maps each ref in another campaign's open task to that
-// campaign.
+// captain's order. canon is Tracker.Canon. tasks are this campaign's
+// task rows in every state, and elsewhere maps each ref in another
+// campaign's open task to that campaign.
 //
-// An issue is out when it is closed, has a task in this campaign, or (in
+// An issue is out when it is outside the tracker's repository (canon
+// refuses its ref or writes it otherwise), when a refs campaign didn't
+// name it, when it is closed, has a task in this campaign, or (in
 // a query campaign) is in elsewhere. It waits when (in a refs campaign)
 // it is in elsewhere, or when its BlockedBy names any open blocker,
 // wherever the blocker is; a cycle waits for ever. A nil BlockedBy counts
@@ -267,14 +286,19 @@ type readyIssues struct {
 // A query campaign's ready issues rank by how many of the pass's waiting
 // issues each blocks, most first, then oldest first: the listing
 // reversed. Under a parent the listing is the parent's order, and ties
-// keep it. A refs campaign's ready issues keep the captain's order. A ref
+// keep it. A refs campaign's ready issues keep the order of q.Refs. A ref
 // listed twice counts once, where it first appears.
-func readyOf(q CampaignQuery, items []tracker.Item, tasks []store.CampaignTask, elsewhere map[string]string) readyIssues {
+func readyOf(q CampaignQuery, canon func(string) (string, error), items []tracker.Item, tasks []store.CampaignTask,
+	elsewhere map[string]string) readyIssues {
 	own := make(map[string]string, len(tasks))
 	for _, t := range tasks {
 		own[t.Ref] = t.State
 	}
 	refs := q.IsRefs()
+	named := make(map[string]int, len(q.Refs))
+	for i, r := range q.Refs {
+		named[r] = i
+	}
 
 	var out readyIssues
 	// pos is each ready issue's place in the listing, for the age order.
@@ -285,6 +309,14 @@ func readyOf(q CampaignQuery, items []tracker.Item, tasks []store.CampaignTask, 
 			continue
 		}
 		seen[it.Ref] = true
+		if c, err := canon(it.Ref); err != nil || c != it.Ref {
+			out.Out = append(out.Out, outIssue{Ref: it.Ref, Reason: outForeign})
+			continue
+		}
+		if _, ok := named[it.Ref]; refs && !ok {
+			out.Out = append(out.Out, outIssue{Ref: it.Ref, Reason: outUnnamed})
+			continue
+		}
 		if it.State == tracker.StateClosed {
 			out.Out = append(out.Out, outIssue{Ref: it.Ref, Reason: outClosed})
 			continue
@@ -320,6 +352,7 @@ func readyOf(q CampaignQuery, items []tracker.Item, tasks []store.CampaignTask, 
 		out.Ready[i].Blocks = blocks[out.Ready[i].Item.Ref]
 	}
 	if refs {
+		slices.SortStableFunc(out.Ready, func(a, b readyIssue) int { return named[a.Item.Ref] - named[b.Item.Ref] })
 		return out
 	}
 	byParent := q.Parent != ""
