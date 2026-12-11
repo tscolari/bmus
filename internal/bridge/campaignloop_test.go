@@ -438,7 +438,9 @@ func TestCampaignRestartDuringPick(t *testing.T) {
 	g.waitTask(id, two)
 	g.waitText("campaign C-0001 picked " + two + " on " + h.ID + " (the captain): Second")
 	require.Len(t, g.pickHails(), 1)
-	require.Len(t, workflows(t, g.d, store.TaskWorkflowID(id, two)), 1)
+	// start-task commits the row before the workflow starts.
+	require.Eventually(t, func() bool { return len(workflows(t, g.d, store.TaskWorkflowID(id, two))) == 1 },
+		30*time.Second, 20*time.Millisecond)
 	require.Equal(t, 1, g.countText("campaign C-0001 picked "+two+" on "+h.ID+" (the captain): Second"))
 }
 
