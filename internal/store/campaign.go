@@ -97,8 +97,9 @@ type CampaignTask struct {
 	Why      string
 	LandedAt *time.Time
 	// Title is the issue's title, one line of at most 200 bytes, and
-	// PickedBy the pick hail that chose the task, or "run" for the
-	// captain's refs: both are written at insert (InsertTask).
+	// PickedBy the pick hail that chose the task, PickedByRun for the
+	// captain's refs or PickedByRanked for a pick: ranked campaign's rank
+	// order: both are written at insert (InsertTask).
 	// DropRequested is why a discard asked the task to drop
 	// (RequestTaskDrop). SetTask writes none of these, nor CreatedAt.
 	Title         string
@@ -384,6 +385,10 @@ const (
 // PickedByRun is the picked_by of a task the captain named (#203): a
 // pick hail's id names Command's pick.
 const PickedByRun = "run"
+
+// PickedByRanked is the picked_by of a task a pick: ranked campaign
+// started in rank order, with no hail (#206, decision 2).
+const PickedByRanked = "ranked"
 
 // Campaign defaults and bounds (#203): max_in_flight runs from 1 to
 // MaxInFlightLimit.

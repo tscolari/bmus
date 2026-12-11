@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -224,6 +225,52 @@ func TestCampaignIntakePick(t *testing.T) {
 	require.Eventually(t, func() bool { return g.campaignRow(id).OpenHail == "" }, 30*time.Second, 20*time.Millisecond)
 }
 
+// More ready issues than one pick offers: an answered none raises
+// nothing on the passes after, because the issues past the fitted offer
+// never count as new. The intake's recorded result carries labels and a
+// cut body for the offered issues only.
+func TestCampaignPickPastOffer(t *testing.T) {
+	t.Parallel()
+	g := newIntakeRig(t, campaignOpts{})
+	backlog := []string{"backlog"}
+	body := strings.Repeat("b", 2*maxPickBody)
+	for i := range maxPickCandidates + 5 {
+		g.fake.Add(tracker.Item{Title: fmt.Sprintf("Issue %d", i), Body: body, Labels: backlog})
+	}
+	id := g.startIntake(CampaignQuery{Labels: backlog}, 2, store.PickCommand)
+	wf := store.CampaignWorkflowID(id, 1)
+
+	h, pc := g.waitPick(1)
+	require.Len(t, pc.Candidates, maxPickCandidates)
+	require.Equal(t, 5, pc.Omitted)
+	g.answer(h.ID, "none")
+	g.waitSteps(wf, "pick-closed", 1)
+	g.waitSteps(wf, "intake", g.steps(wf, "intake")+3)
+	require.Len(t, g.pickHails(), 1, "the omitted issues are no new offer")
+
+	steps, err := dbos.GetWorkflowSteps(g.d.dbos, wf)
+	require.NoError(t, err)
+	var it campaignIntake
+	for _, st := range steps {
+		if st.StepName == "intake" {
+			out, ok := st.Output.(string)
+			require.True(t, ok, "%T", st.Output)
+			require.NoError(t, json.Unmarshal([]byte(out), &it))
+		}
+	}
+	require.Len(t, it.Ready, maxPickCandidates+5)
+	for i, c := range it.Ready {
+		if i < maxPickCandidates {
+			require.Len(t, c.Body, maxPickBody)
+			require.Equal(t, backlog, c.Labels)
+		} else {
+			require.Empty(t, c.Body)
+			require.Empty(t, c.Labels)
+			require.NotEmpty(t, c.Title)
+		}
+	}
+}
+
 // Plan Verification 5: Command's pick is acted on only after its
 // countermand window, and a captain's countermand inside the window is
 // what the campaign acts on. Command's decision is written as decideCommand
@@ -302,7 +349,7 @@ func TestCampaignRankedPick(t *testing.T) {
 	id := g.startIntake(CampaignQuery{Labels: backlog}, 1, store.PickRanked)
 
 	tk := g.waitTask(id, three)
-	require.Equal(t, pickedByRanked, tk.PickedBy)
+	require.Equal(t, store.PickedByRanked, tk.PickedBy)
 	g.waitText("campaign C-0001 started " + three + ": Third")
 	wf := store.CampaignWorkflowID(id, 1)
 	g.waitSteps(wf, "intake", g.steps(wf, "intake")+2)

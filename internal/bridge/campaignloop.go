@@ -38,9 +38,6 @@ const (
 	// campaignListTimeout bounds a pass's List: up to 500 issues, a page
 	// per 100 and a blocked_by read per blocked issue.
 	campaignListTimeout = 2 * time.Minute
-	// pickedByRanked is the picked_by of a task a pick: ranked campaign
-	// started in rank order (decision 2).
-	pickedByRanked = "ranked"
 )
 
 // What woke a campaign (campaignWake.Kind).
@@ -381,7 +378,7 @@ func (l *campaignLoop) fill(it campaignIntake, left int) error {
 	case it.Refs || it.Pick == store.PickRanked:
 		by := store.PickedByRun
 		if !it.Refs {
-			by = pickedByRanked
+			by = store.PickedByRanked
 		}
 		for _, c := range it.Ready[:min(left, len(it.Ready))] {
 			chosen = append(chosen, pickedIssue{Ref: c.Ref, Title: c.Title, PickedBy: by})
@@ -392,9 +389,9 @@ func (l *campaignLoop) fill(it campaignIntake, left int) error {
 			return err
 		}
 	}
-	for i, p := range chosen {
+	for _, p := range chosen {
 		start, err := dbos.RunAsStep(l.ctx, func(c context.Context) (bool, error) {
-			return daemonFrom(c).startCampaignTask(c, l.id, it.Repo, p, fmt.Sprintf("start:g%d:p%d:%d", l.gen, l.pass, i))
+			return daemonFrom(c).startCampaignTask(c, l.id, it.Repo, p)
 		}, append([]dbos.StepOption{dbos.WithStepName("start-task")}, storeRetries...)...)
 		if err != nil {
 			return err
@@ -410,7 +407,8 @@ func (l *campaignLoop) fill(it campaignIntake, left int) error {
 
 // pick raises a campaign_pick for the pass's ready issues and left free
 // slots when the offer changed since the last pass that read the tracker
-// (a ref this generation never offered, or more free slots), waits for
+// (a ref of the fitted offer this generation never offered, or more free
+// slots), waits for
 // its final decision and returns the issues it takes in the decision's
 // order (section 5). The open hail is recorded on the campaign
 // (pick-hail) for the belay, which this loop then checks itself, as a
@@ -418,12 +416,9 @@ func (l *campaignLoop) fill(it campaignIntake, left int) error {
 // the decision is final. A hail closed undecided takes nothing, and so
 // does a decision that doesn't parse, logged once.
 func (l *campaignLoop) pick(it campaignIntake, left int) ([]pickedIssue, error) {
-	changed := left > l.lastFree
-	for _, c := range it.Ready {
-		changed = changed || !l.offered[c.Ref]
-	}
+	more := left > l.lastFree
 	l.lastFree = left
-	if left == 0 || len(it.Ready) == 0 || !changed {
+	if left == 0 || len(it.Ready) == 0 {
 		return nil, nil
 	}
 	h, err := campaignPickHail(CampaignPickContext{Campaign: l.id, Repo: it.Repo, Free: left, Candidates: it.Ready,
@@ -431,9 +426,18 @@ func (l *campaignLoop) pick(it campaignIntake, left int) ([]pickedIssue, error) 
 	if err != nil {
 		return nil, err
 	}
+	// The change is read on the fitted offer: issues past what one pick
+	// offers are never offered, and must not count as new on every pass.
 	var offer CampaignPickContext
 	if err := json.Unmarshal(h.Context, &offer); err != nil {
 		return nil, err
+	}
+	changed := more
+	for _, c := range offer.Candidates {
+		changed = changed || !l.offered[c.Ref]
+	}
+	if !changed {
+		return nil, nil
 	}
 	for _, c := range offer.Candidates {
 		l.offered[c.Ref] = true
@@ -606,8 +610,21 @@ func (d *Daemon) readCampaignIntake(ctx context.Context, c store.Campaign, ts []
 			return "", err
 		}
 	}
-	for _, x := range r.Ready {
-		in.Ready = append(in.Ready, x.candidate())
+	// The step's recorded result is kept for good: only what a pick can
+	// offer carries labels and a body, cut as the pick cuts them, and a
+	// refs or ranked campaign, which raises no pick, carries none.
+	pickable := 0
+	if !in.Refs && c.Pick != store.PickRanked {
+		pickable = maxPickCandidates
+	}
+	for i, x := range r.Ready {
+		cd := x.candidate()
+		if i < pickable {
+			cd.Body = clip(oneLine(cd.Body), maxPickBody)
+		} else {
+			cd.Body, cd.Labels = "", nil
+		}
+		in.Ready = append(in.Ready, cd)
 	}
 	for _, w := range r.Waiting {
 		in.Waiting = append(in.Waiting, CampaignWaiting{Ref: w.Item.Ref, Title: oneLine(w.Item.Title),
@@ -689,11 +706,12 @@ func (d *Daemon) campaignNoteOnce(ctx context.Context, id, key, text string) err
 // ref git refuses as a branch inserts the task dropped with that reason,
 // which keeps the ref out from then on. No slot, an open task elsewhere
 // and a campaign being belayed or ended skip it. It reports whether the
-// caller starts the task's workflow. Every skip is logged once under
-// once.
-func (d *Daemon) startCampaignTask(ctx context.Context, id, repo string, p pickedIssue, once string) (bool, error) {
+// caller starts the task's workflow. Each skip is logged once per ref
+// and reason.
+func (d *Daemon) startCampaignTask(ctx context.Context, id, repo string, p pickedIssue) (bool, error) {
+	// Keyed by ref and reason, so a lasting failure logs once.
 	skip := func(why string) (bool, error) {
-		return false, d.campaignNoteOnce(ctx, id, once, fmt.Sprintf("campaign %s skipped %s: %s", id, p.Ref, why))
+		return false, d.campaignNoteOnce(ctx, id, "skip:"+p.Ref+":"+why, fmt.Sprintf("campaign %s skipped %s: %s", id, p.Ref, why))
 	}
 	// A re-run after the first run's insert committed finds its row, and
 	// starts the task if the first did.
@@ -742,7 +760,7 @@ func (d *Daemon) startCampaignTask(ctx context.Context, id, repo string, p picke
 	}
 	title := oneLine(it.Title)
 	text := fmt.Sprintf("campaign %s started %s: %s", id, p.Ref, title)
-	if p.PickedBy != store.PickedByRun && p.PickedBy != pickedByRanked {
+	if p.PickedBy != store.PickedByRun && p.PickedBy != store.PickedByRanked {
 		text = fmt.Sprintf("campaign %s picked %s on %s (%s): %s", id, p.Ref, p.PickedBy, deciderName(p.DecidedBy), title)
 	}
 	insert := func() (bool, error) {
