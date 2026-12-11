@@ -357,7 +357,9 @@ type Campaign struct {
 	MaxRounds      int
 	CreatedAt      time.Time
 	EndedAt        *time.Time
-	// Query is the tracker query's JSON, "" for a campaign over refs.
+	// Query is what the campaign works through as JSON: the captain's
+	// refs or a tracker query (bridge.CampaignQuery, #205). Stage 3's run
+	// still writes "" for its one issue.
 	// MaxInFlight bounds the tasks holding or waiting for a slot, Pick is
 	// how intake picks (PickCommand or PickRanked), and Generation the
 	// campaign workflow that runs it (CampaignWorkflowID). OpenHail is
