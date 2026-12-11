@@ -499,3 +499,55 @@ func TestCampaignWorkflowID(t *testing.T) {
 	require.Equal(t, "campaign/C-0001/gen/2", CampaignWorkflowID("C-0001", 2))
 	require.Equal(t, "campaign/C-0001/gen/12", CampaignWorkflowID("C-0001", 12))
 }
+
+// OpenTaskCampaigns maps every open task's ref to its campaign and leaves
+// landed and dropped tasks out (#206).
+func TestOpenTaskCampaigns(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTest(t)
+	newCampaign(t, s, "C-0001", 3)
+	newCampaign(t, s, "C-0002", 3)
+	newTask(t, s, "C-0001", "o/r#1")
+	newTask(t, s, "C-0001", "o/r#2")
+	newTask(t, s, "C-0002", "o/r#3")
+	newTask(t, s, "C-0002", "o/r#4")
+	setState(t, s, "C-0001", "o/r#2", TaskLanded)
+	setState(t, s, "C-0002", "o/r#4", TaskDropped)
+	got, err := s.OpenTaskCampaigns(ctx)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"o/r#1": "C-0001", "o/r#3": "C-0002"}, got)
+}
+
+// SetCampaignOpenHail records and clears the open pick, once per value,
+// only in the campaign's generation, with no log entry (#206).
+func TestSetCampaignOpenHail(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := openTest(t)
+	newCampaign(t, s, "C-0001", 2)
+	last, err := s.LastLogID(ctx)
+	require.NoError(t, err)
+	for i := range 2 {
+		wrote, err := s.SetCampaignOpenHail(ctx, "C-0001", 0, "H-0001")
+		require.NoError(t, err)
+		require.Equal(t, i == 0, wrote)
+	}
+	c, err := s.GetCampaign(ctx, "C-0001")
+	require.NoError(t, err)
+	require.Equal(t, "H-0001", c.OpenHail)
+	wrote, err := s.SetCampaignOpenHail(ctx, "C-0001", 1, "")
+	require.NoError(t, err)
+	require.True(t, wrote)
+	_, err = s.NextCampaignGeneration(ctx, "C-0001", 1, LogEntry{Text: "next"})
+	require.NoError(t, err)
+	wrote, err = s.SetCampaignOpenHail(ctx, "C-0001", 1, "H-0002")
+	require.NoError(t, err)
+	require.False(t, wrote, "a stale generation writes nothing")
+	c, err = s.GetCampaign(ctx, "C-0001")
+	require.NoError(t, err)
+	require.Empty(t, c.OpenHail)
+	require.Equal(t, 1, logCount(t, s, last), "only the generation's entry")
+	_, err = s.SetCampaignOpenHail(ctx, "C-0009", 1, "H-0001")
+	require.ErrorIs(t, err, sql.ErrNoRows)
+}

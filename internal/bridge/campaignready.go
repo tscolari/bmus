@@ -39,6 +39,10 @@ const campaignListLimit = 500
 //
 //	{"all_open": true}
 //
+// A query campaign with watch set never drains: it runs until belayed
+// (decision 5), {"labels": ["auth"], "watch": true}. A refs campaign
+// takes no watch.
+//
 // An empty object is no query and is refused, so a query that lost its
 // fields never widens to every open issue.
 type CampaignQuery struct {
@@ -47,6 +51,7 @@ type CampaignQuery struct {
 	Milestone string   `json:"milestone,omitempty"`
 	Parent    string   `json:"parent,omitempty"`
 	AllOpen   bool     `json:"all_open,omitempty"`
+	Watch     bool     `json:"watch,omitempty"`
 }
 
 // IsRefs reports whether q is a refs campaign's: the captain's pick, read
@@ -59,7 +64,7 @@ func (q CampaignQuery) hasFilter() bool {
 }
 
 // Check refuses a query the run would refuse, without asking the
-// tracker: refs together with a query field or all_open; neither refs nor
+// tracker: refs together with a query field, all_open or watch; neither refs nor
 // a query; all_open together with a label, milestone or parent; an empty
 // or repeated ref; an empty label or one starting bmus: (in any case, the
 // bridge's own labels); a blank milestone or parent; a label, milestone
@@ -68,6 +73,9 @@ func (q CampaignQuery) Check() error {
 	if q.IsRefs() {
 		if q.hasFilter() || q.AllOpen {
 			return errors.New("a campaign takes refs or a query, not both")
+		}
+		if q.Watch {
+			return errors.New("watch keeps a query campaign running; a refs campaign ends with its refs")
 		}
 		seen := map[string]bool{}
 		for _, r := range q.Refs {
@@ -123,7 +131,7 @@ func (q CampaignQuery) Canonical(canon func(string) (string, error)) (CampaignQu
 	if err := q.Check(); err != nil {
 		return CampaignQuery{}, err
 	}
-	out := CampaignQuery{Labels: slices.Clone(q.Labels), Milestone: q.Milestone, AllOpen: q.AllOpen}
+	out := CampaignQuery{Labels: slices.Clone(q.Labels), Milestone: q.Milestone, AllOpen: q.AllOpen, Watch: q.Watch}
 	if q.Parent != "" {
 		p, err := canon(q.Parent)
 		if err != nil {

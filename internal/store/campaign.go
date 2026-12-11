@@ -991,3 +991,50 @@ func (s *Store) BelayCampaign(ctx context.Context, id string, entry LogEntry) (b
 	})
 	return wrote, err
 }
+
+// OpenTaskCampaigns maps the ref of every task that hasn't landed or been
+// dropped, in any campaign, to its campaign (#206): a pass leaves out, or
+// waits on, an issue another campaign's open task holds.
+func (s *Store) OpenTaskCampaigns(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT ref, campaign_id FROM campaign_tasks WHERE state NOT IN (?, ?)`,
+		TaskLanded, TaskDropped)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]string{}
+	for rows.Next() {
+		var ref, id string
+		if err := rows.Scan(&ref, &id); err != nil {
+			return nil, err
+		}
+		out[ref] = id
+	}
+	return out, rows.Err()
+}
+
+// SetCampaignOpenHail records hail as campaign id's open campaign_pick, or
+// clears it with "", with no log entry (#206, stage 4 plan section 10's
+// belay reads it). A gen of 0 reads as 1. A campaign past gen, or already
+// holding hail, is left alone. It reports whether it wrote; a missing
+// campaign returns sql.ErrNoRows.
+func (s *Store) SetCampaignOpenHail(ctx context.Context, id string, gen int, hail string) (bool, error) {
+	gen = max(gen, 1)
+	wrote := false
+	err := s.withTx(ctx, func(tx *sql.Tx) error {
+		var (
+			cur int
+			old string
+		)
+		if err := tx.QueryRowContext(ctx, `SELECT generation, open_hail FROM campaigns WHERE id = ?`, id).Scan(&cur, &old); err != nil {
+			return err
+		}
+		if cur != gen || old == hail {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE campaigns SET open_hail = ? WHERE id = ?`, hail, id)
+		wrote = err == nil
+		return err
+	})
+	return wrote, err
+}

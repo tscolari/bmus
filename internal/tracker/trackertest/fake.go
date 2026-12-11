@@ -54,6 +54,14 @@ type Fake struct {
 
 var _ tracker.Tracker = (*Fake)(nil)
 
+// SetErr sets Err under the fake's lock, for a test that changes it while
+// the bridge reads the fake.
+func (f *Fake) SetErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Err = err
+}
+
 // Name is "fake".
 func (f *Fake) Name() string { return "fake" }
 
