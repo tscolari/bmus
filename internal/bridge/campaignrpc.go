@@ -176,8 +176,12 @@ func rpcCampaignBelay(ctx context.Context, d *Daemon, raw json.RawMessage) (any,
 // default); a branch that already exists on the repo's remote, or that
 // another campaign's open task on the repo lands on (checked in the
 // insert's transaction). Then the
-// campaign and its task are inserted in one transaction
-// (store.InsertCampaignWithTask) and campaign/<id> starts. A start that fails
+// campaign, a refs campaign of the one issue ({"refs": [ref]}, #206), and
+// its task are inserted in one transaction (store.InsertCampaignWithTask)
+// and campaign/<id> starts; its first pass starts the task's workflow
+// (attach). The task goes in with the campaign so that the branch the run
+// checked, the default or --branch, is the one it lands on, and a task
+// the insert refuses leaves no campaign behind. A start that fails
 // leaves the campaign running, and the bridge's next startup starts it
 // (attachCampaigns).
 func (d *Daemon) runCampaign(ctx context.Context, a CampaignRunArgs) (CampaignView, error) {
@@ -316,7 +320,7 @@ func (d *Daemon) runCampaign(ctx context.Context, a CampaignRunArgs) (CampaignVi
 	}
 
 	c := store.Campaign{ID: id, Land: land, Repo: a.Repo, BaseRef: base, Division: a.Division, Assignee: a.Assignee,
-		ReviewDivision: reviewDivision, MaxRounds: maxRounds}
+		ReviewDivision: reviewDivision, MaxRounds: maxRounds, Query: CampaignQuery{Refs: []string{ref}}.JSON()}
 	t := store.CampaignTask{Ref: ref, MaxRounds: maxRounds, Branch: branch, Title: it.Title, PickedBy: store.PickedByRun}
 	entry, err := logEntry(store.LogKindCampaign, "", "", "campaign "+id+" started: "+CampaignRunText(c, t),
 		map[string]any{"repo": a.Repo, "base_ref": base, "division": a.Division, "assignee": a.Assignee,
@@ -335,7 +339,7 @@ func (d *Daemon) runCampaign(ctx context.Context, a CampaignRunArgs) (CampaignVi
 	case err != nil:
 		return CampaignView{}, fmt.Errorf("insert campaign %s: %w", id, err)
 	}
-	if err := d.startCampaign(id); err != nil {
+	if err := d.startCampaign(id, 1); err != nil {
 		return CampaignView{}, fmt.Errorf("campaign %s was created but its workflow didn't start; the bridge starts it "+
 			"at its next startup: %w", id, err)
 	}
@@ -453,6 +457,11 @@ func (d *Daemon) belayCampaign(ctx context.Context, a CampaignBelayArgs) (Campai
 		if errors.Is(err, store.ErrCampaignEnded) {
 			return CampaignBelayResult{}, badRequest("campaign %s has ended", c.ID)
 		}
+		return CampaignBelayResult{}, err
+	}
+	// The loop stops intake on its next pass, and waits for the tasks the
+	// sweep below drops (#206).
+	if err := d.notifyCampaign(ctx, c.ID, campaignWake{Kind: wakeBelayed}); err != nil {
 		return CampaignBelayResult{}, err
 	}
 	res := CampaignBelayResult{Hails: []string{}, Orders: []CampaignOrderEnded{}}

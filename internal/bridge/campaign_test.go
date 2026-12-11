@@ -92,7 +92,8 @@ func newCampaignRig(t *testing.T, o campaignOpts) *campaignRig {
 	if !o.noCampaign {
 		db := campaignDB(t, g.home)
 		_, err = db.ExecContext(ctx, `INSERT INTO campaigns (id, repo, base_ref, division, assignee, review_division, max_rounds,
-			created_at) VALUES (?, 'app', 'main', 'eng', 'sorell', 'science', ?, ?)`, testCampaign, o.maxRounds, time.Now().UTC())
+			created_at, query) VALUES (?, 'app', 'main', 'eng', 'sorell', 'science', ?, ?, ?)`, testCampaign, o.maxRounds,
+			time.Now().UTC(), CampaignQuery{Refs: []string{g.ref}}.JSON())
 		require.NoError(t, err)
 		_, err = db.ExecContext(ctx, `INSERT INTO campaign_tasks (campaign_id, ref, workflow_id, max_rounds, branch)
 			VALUES (?, ?, ?, ?, ?)`, testCampaign, g.ref, g.task, o.maxRounds, "campaign/C-0001/1")
@@ -108,6 +109,7 @@ func newCampaignRig(t *testing.T, o campaignOpts) *campaignRig {
 	g.cfg.taskRecheck = 300 * time.Millisecond
 	g.cfg.landBackoff = 10 * time.Millisecond
 	g.cfg.taskStepHook = o.stepHook
+	g.cfg.campaignPasses = 1 << 20 // one generation: result reads generation 1's
 	g.cfg.trackerRetries = []dbos.StepOption{dbos.WithStepMaxRetries(2), dbos.WithStepBaseInterval(10 * time.Millisecond),
 		dbos.WithStepMaxInterval(50 * time.Millisecond)}
 	if o.regs != nil {
@@ -387,6 +389,7 @@ func (g *campaignRig) result() TaskResult {
 	cres, err := ch.GetResult(dbos.WithHandleTimeout(60 * time.Second))
 	require.NoError(g.t, err)
 	require.Equal(g.t, map[string]string{g.ref: g.row().State}, cres.Tasks)
+	require.NotEmpty(g.t, cres.Ended)
 	cp, err := g.d.store.GetCampaign(g.t.Context(), testCampaign)
 	require.NoError(g.t, err)
 	require.Equal(g.t, store.CampaignEnded, cp.State)
@@ -508,7 +511,7 @@ func TestCampaignTaskRounds(t *testing.T) {
 		g.ref + " round 2: review " + review2.ID + " passed",
 		g.ref + " round 2: " + fix.ID + " (" + c2[:12] + ") waits to land on campaign/C-0001/1: " + lh.ID,
 		g.ref + " landed on campaign/C-0001/1 at " + c2[:12],
-		"campaign C-0001 ended: " + g.ref + " landed",
+		"campaign C-0001 ended: drained; landed 1, dropped 0",
 	} {
 		require.Contains(t, texts, want)
 	}

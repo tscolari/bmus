@@ -168,9 +168,12 @@ func startFindings(ctx dbos.Context, orderID string) error {
 //     dropped, and finding-failed for one out of retries.
 //  5. findings-summary logs "findings of ORD-0001: filed 4, dropped 1,
 //     failed 0".
-//  6. The captain's review (reviewFindings, #156): a tracker_review hail
+//  6. wake-campaigns, when anything was filed, wakes every running
+//     campaign's current generation with issues-filed (#206).
+//  7. The captain's review (reviewFindings, #156): a tracker_review hail
 //     when anything was filed, dropped or failed, a wait with no
-//     deadline, and the answer acted on.
+//     deadline, and the answer acted on, then wake-campaigns again when
+//     it restored anything.
 //
 // Its notes are written once per order (store.AppendLogOnce), so a step
 // re-run after its transaction committed logs nothing twice.
@@ -206,7 +209,19 @@ func findingsWorkflow(ctx dbos.Context, in FindingsInput) (FindingsResult, error
 	if err != nil {
 		return res, err
 	}
-	err = reviewFindings(ctx, in.OrderID, b, &res)
+	if res.Filed > 0 {
+		if err := storeStep(ctx, "wake-campaigns", func(c context.Context, d *Daemon) error {
+			return d.wakeCampaigns(c, wakeIssuesFiled)
+		}); err != nil {
+			return res, err
+		}
+	}
+	if err = reviewFindings(ctx, in.OrderID, b, &res); err != nil || res.Restored == 0 {
+		return res, err
+	}
+	err = storeStep(ctx, "wake-campaigns", func(c context.Context, d *Daemon) error {
+		return d.wakeCampaigns(c, wakeIssuesFiled)
+	})
 	return res, err
 }
 

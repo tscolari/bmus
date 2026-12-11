@@ -211,6 +211,13 @@ type Config struct {
 	// that gives it a new open order or hail, before it checks whether
 	// its campaign is being belayed (#186).
 	taskStepHook func(d *Daemon, step string)
+	// campaignPasses, if set, replaces defaultCampaignPasses: the passes
+	// a campaign generation runs before it hands over (#206).
+	campaignPasses int
+	// campaignStepHook, if set, is called by a campaign workflow after
+	// next-generation and pick-hail (#206). Tests use it to stop the
+	// bridge between a step and what follows it.
+	campaignStepHook func(ctx context.Context, step string)
 }
 
 // MaxHailParkAfter is the longest Config.HailParkAfter: combadge serve's
@@ -381,6 +388,11 @@ type Daemon struct {
 	landBackoff time.Duration
 	// taskStepHook is Config's.
 	taskStepHook func(d *Daemon, step string)
+	// campaignPasses is how many passes a campaign generation runs
+	// (#206).
+	campaignPasses int
+	// campaignStepHook is Config's.
+	campaignStepHook func(ctx context.Context, step string)
 }
 
 // daemonKey is the context key under which the Daemon travels to workflows.
@@ -553,6 +565,8 @@ func Run(ctx context.Context, cfg Config) (err error) {
 		taskRecheck:       cmp.Or(cfg.taskRecheck, defaultTaskRecheck),
 		landBackoff:       cmp.Or(cfg.landBackoff, defaultLandBackoff),
 		taskStepHook:      cfg.taskStepHook,
+		campaignPasses:    cmp.Or(cfg.campaignPasses, defaultCampaignPasses),
+		campaignStepHook:  cfg.campaignStepHook,
 		maxBundleBytes:    cmp.Or(cfg.MaxBundleBytes, DefaultMaxBundleBytes),
 		divisions:         maps.Clone(cfg.Divisions), limits: roster.Transporter,
 		standingOrdersDefault: cfg.StandingOrders, wakeSend: cfg.wakeSend,

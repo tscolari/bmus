@@ -43,9 +43,6 @@ const (
 	// taskOrdersTopic carries taskOrderMsg to a task workflow when one of
 	// its orders ends or splits (notifyTask).
 	taskOrdersTopic = "task-orders"
-	// taskEndedTopic carries taskEndedMsg from a task workflow to its
-	// campaign's.
-	taskEndedTopic = "task-ended"
 	// defaultTaskRecheck is how often a task rereads an order it waits
 	// on, and a campaign its task, without a message.
 	defaultTaskRecheck = 15 * time.Minute
@@ -61,25 +58,15 @@ const (
 	stallFailed        = "failed"
 )
 
-// campaignWorkflowID is campaign id's workflow id: generation 1's, the
-// only one before the intake loop (store.CampaignWorkflowID).
+// campaignWorkflowID is campaign id's generation 1 workflow id
+// (store.CampaignWorkflowID).
 func campaignWorkflowID(id string) string { return store.CampaignWorkflowID(id, 1) }
 
-// CampaignInput is a campaign workflow's input.
-type CampaignInput struct {
-	CampaignID string
-}
-
-// CampaignResult is how a campaign ended: each task's final state, by
-// ref.
-type CampaignResult struct {
-	Tasks map[string]string
-}
-
-// TaskInput is a task workflow's input: its campaign's workflow id
-// (Parent, told when the task ends), the campaign and the tracker ref.
+// TaskInput is a task workflow's input: the campaign and the tracker
+// ref. Parent, stage 3's campaign workflow id, is no longer read: the
+// task tells its campaign's current generation (tell-campaign, #206).
 type TaskInput struct {
-	Parent     string
+	Parent     string `json:",omitempty"`
 	CampaignID string
 	Ref        string
 }
@@ -94,12 +81,6 @@ type TaskResult struct {
 // split (notifyTask). The task reads the row: the message only wakes it.
 type taskOrderMsg struct {
 	Order string
-	State string
-}
-
-// taskEndedMsg tells a campaign that its task ended, in State.
-type taskEndedMsg struct {
-	Ref   string
 	State string
 }
 
@@ -123,27 +104,31 @@ func (d *Daemon) notifyTask(tx *sql.Tx, o store.TaskOrder) error {
 	return nil
 }
 
-// attachCampaigns starts the workflow of every campaign that hasn't
-// ended, at startup: one inserted but never started (a crash between
-// campaign.run's insert and its start) starts now, and one that exists
-// is left as it is (the workflow id is the idempotency key).
+// attachCampaigns starts the current generation of every campaign that
+// hasn't ended, at startup (#206): one inserted but never started (a
+// crash between campaign.run's insert and its start), or a generation
+// whose start a crash cut off between next-generation and the child's
+// start, starts now, and one that exists is left as it is (the workflow
+// id is the idempotency key).
 func (d *Daemon) attachCampaigns(ctx context.Context) error {
 	cs, err := d.store.OpenCampaigns(ctx)
 	if err != nil {
 		return fmt.Errorf("list campaigns: %w", err)
 	}
 	for _, c := range cs {
-		if err := d.startCampaign(c.ID); err != nil {
+		if err := d.startCampaign(c.ID, c.Generation); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// startCampaign starts campaign id's workflow, unless it exists already.
-func (d *Daemon) startCampaign(id string) error {
-	wf := campaignWorkflowID(id)
-	if _, err := dbos.RunWorkflow(d.dbos, campaignWorkflow, CampaignInput{CampaignID: id}, dbos.WithWorkflowID(wf)); err != nil {
+// startCampaign starts generation gen of campaign id's workflow, unless
+// it exists already.
+func (d *Daemon) startCampaign(id string, gen int) error {
+	wf := store.CampaignWorkflowID(id, gen)
+	if _, err := dbos.RunWorkflow(d.dbos, campaignWorkflow, CampaignInput{CampaignID: id, Generation: max(gen, 1)},
+		dbos.WithWorkflowID(wf)); err != nil {
 		return fmt.Errorf("start campaign %s: %w", wf, err)
 	}
 	return nil
@@ -155,62 +140,13 @@ type campaignTaskCheck struct {
 	Live  bool
 }
 
-// campaignWorkflow runs campaign in.CampaignID (section 5): a
-// campaign-tasks step reads its tasks, each starts as a child
-// (campaign/<id>/task/<ref>), and the campaign waits for each to end, on
-// taskEndedTopic and at least every taskRecheck (check-task reads the
-// task's row and whether its workflow is live). Then campaign-end sets
-// the campaign ended and logs each task's state. Stage 4 turns the wait
-// into intake.
-func campaignWorkflow(ctx dbos.Context, in CampaignInput) (CampaignResult, error) {
-	wf, err := dbos.GetWorkflowID(ctx)
-	if err != nil {
-		return CampaignResult{}, err
-	}
-	refs, err := dbos.RunAsStep(ctx, func(c context.Context) ([]string, error) {
-		ts, err := daemonFrom(c).store.CampaignTasks(c, in.CampaignID)
-		var refs []string
-		for _, t := range ts {
-			refs = append(refs, t.Ref)
-		}
-		return refs, err
-	}, append([]dbos.StepOption{dbos.WithStepName("campaign-tasks")}, storeRetries...)...)
-	if err != nil {
-		return CampaignResult{}, err
-	}
-	for _, ref := range refs {
-		if _, err := dbos.RunWorkflow(ctx, campaignTaskWorkflow, TaskInput{Parent: wf, CampaignID: in.CampaignID, Ref: ref},
-			dbos.WithWorkflowID(store.TaskWorkflowID(in.CampaignID, ref))); err != nil {
-			return CampaignResult{}, err
-		}
-	}
-	res := CampaignResult{Tasks: map[string]string{}}
-	for _, ref := range refs {
-		state, err := awaitTask(ctx, in.CampaignID, ref)
-		if err != nil {
-			return CampaignResult{}, err
-		}
-		res.Tasks[ref] = state
-	}
-	_, err = dbos.RunAsStep(ctx, func(c context.Context) (bool, error) {
-		parts := make([]string, 0, len(refs))
-		for _, ref := range refs {
-			parts = append(parts, ref+" "+res.Tasks[ref])
-		}
-		text := "campaign " + in.CampaignID + " ended"
-		if len(parts) > 0 {
-			text += ": " + strings.Join(parts, ", ")
-		}
-		return daemonFrom(c).store.EndCampaign(c, in.CampaignID, store.LogEntry{Text: text})
-	}, append([]dbos.StepOption{dbos.WithStepName("campaign-end")}, storeRetries...)...)
-	return res, err
-}
-
 // awaitTask waits for task ref's workflow to end and returns the task's
-// state as its row holds it then. A task-ended message only wakes the
-// wait: the row and the workflow's status decide, read in check-task.
-// The task sends the message just before it returns, so a message with
-// the workflow still live is followed by a short durable sleep.
+// state as its row holds it then: a belaying campaign waits for each
+// open task (#206). A task-ended wake for ref only wakes the wait: the
+// row and the workflow's status decide, read in check-task. The task
+// sends the wake just before it returns, so a wake for ref with the
+// workflow still live is followed by a short durable sleep. A wake for
+// another task, or of another kind, is read and the wait goes on.
 func awaitTask(ctx dbos.Context, campaignID, ref string) (string, error) {
 	task := store.TaskWorkflowID(campaignID, ref)
 	told := false
@@ -236,10 +172,10 @@ func awaitTask(ctx dbos.Context, campaignID, ref string) (string, error) {
 			}
 			continue
 		}
-		_, err = dbos.Recv[taskEndedMsg](ctx, taskEndedTopic, taskRecheckOf(ctx))
+		w, err := dbos.Recv[campaignWake](ctx, campaignWakeTopic, taskRecheckOf(ctx))
 		switch {
 		case err == nil:
-			told = true
+			told = w.Kind == wakeTaskEnded && w.Ref == ref
 		case errors.Is(err, dbos.ErrTimeout):
 		case ctx.Err() != nil || !isRecvDecodeError(err):
 			return "", err
@@ -313,7 +249,8 @@ type taskRun struct {
 
 // campaignTaskWorkflow drives task in.Ref of campaign in.CampaignID
 // through its rounds (section 5), stalls (section 6) and land (section 7,
-// landTask), then tells its campaign.
+// landTask), then tells its campaign's current generation
+// (tell-campaign).
 func campaignTaskWorkflow(ctx dbos.Context, in TaskInput) (TaskResult, error) {
 	wf, err := dbos.GetWorkflowID(ctx)
 	if err != nil {
@@ -361,10 +298,13 @@ func campaignTaskWorkflow(ctx dbos.Context, in TaskInput) (TaskResult, error) {
 			return TaskResult{}, err
 		}
 	}
-	if in.Parent != "" {
-		if err := dbos.Send(ctx, in.Parent, taskEndedMsg{Ref: in.Ref, State: r.result.State}, taskEndedTopic); err != nil {
-			return TaskResult{}, err
-		}
+	// tell-campaign wakes the campaign's current generation, read from
+	// its row (notifyCampaign): the generation that started the task may
+	// have handed over since.
+	if err := storeStep(ctx, "tell-campaign", func(c context.Context, d *Daemon) error {
+		return d.notifyCampaign(c, in.CampaignID, campaignWake{Kind: wakeTaskEnded, Ref: in.Ref})
+	}); err != nil {
+		return TaskResult{}, err
 	}
 	return r.result, nil
 }
