@@ -26,6 +26,7 @@ func TestCampaignQueryJSON(t *testing.T) {
 		{"milestone", CampaignQuery{Milestone: "v2"}, `{"milestone":"v2"}`},
 		{"parent", CampaignQuery{Parent: "#40"}, `{"parent":"#40"}`},
 		{"all open", CampaignQuery{AllOpen: true}, `{"all_open":true}`},
+		{"watch", CampaignQuery{Labels: []string{"auth"}, Watch: true}, `{"labels":["auth"],"watch":true}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, tc.q.Check())
@@ -53,6 +54,8 @@ func TestCampaignQueryRefused(t *testing.T) {
 		{"refs and milestone", `{"refs":["#1"],"milestone":"v2"}`, "refs or a query, not both"},
 		{"refs and parent", `{"refs":["#1"],"parent":"#40"}`, "refs or a query, not both"},
 		{"refs and all open", `{"refs":["#1"],"all_open":true}`, "refs or a query, not both"},
+		{"refs and watch", `{"refs":["#1"],"watch":true}`, "a refs campaign ends with its refs"},
+		{"watch alone", `{"watch":true}`, "needs a label, a milestone or a parent"},
 		{"no refs", `{"refs":[]}`, "refs is empty"},
 		{"empty ref", `{"refs":["#1",""]}`, "empty ref"},
 		{"repeated ref", `{"refs":["#1","#2","#1"]}`, "#1 given twice"},
@@ -82,9 +85,9 @@ func TestCampaignQueryCanonical(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, CampaignQuery{Refs: []string{"#3", "#1"}}, q, "canonical, in the captain's order")
 
-	q, err = CampaignQuery{Labels: []string{"auth"}, Parent: "#40"}.Canonical(f.Canon)
+	q, err = CampaignQuery{Labels: []string{"auth"}, Parent: "#40", Watch: true}.Canonical(f.Canon)
 	require.NoError(t, err)
-	assert.Equal(t, CampaignQuery{Labels: []string{"auth"}, Parent: "#40"}, q)
+	assert.Equal(t, CampaignQuery{Labels: []string{"auth"}, Parent: "#40", Watch: true}, q)
 
 	_, err = CampaignQuery{Refs: []string{"#3", " #3"}}.Canonical(f.Canon)
 	require.ErrorContains(t, err, `refs #3 and  #3 are both #3`)

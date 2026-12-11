@@ -108,7 +108,7 @@ func TestCampaignCLI(t *testing.T) {
 	require.NoError(t, st.InsertCrew(ctx, store.Crew{ID: "sorell", Name: "Sorell", Division: "eng", Status: store.CrewOnDeck},
 		store.LogEntry{Kind: "crew", Text: "added"}))
 	require.NoError(t, st.InsertCampaignWithTask(ctx, store.Campaign{ID: "C-0001", Land: "push", Repo: "app", BaseRef: "main",
-		Assignee: "sorell", ReviewDivision: "science", MaxRounds: 3},
+		Assignee: "sorell", ReviewDivision: "science", MaxRounds: 3, Query: `{"refs":["#12"]}`},
 		store.CampaignTask{Ref: "#12", MaxRounds: 3, Branch: "campaign/C-0001/-12"}, store.LogEntry{Text: "started"}))
 	require.NoError(t, st.Close())
 	e.startBridge(t)

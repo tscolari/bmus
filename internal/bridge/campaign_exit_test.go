@@ -209,7 +209,7 @@ func TestCampaignsStage3Exit(t *testing.T) {
 		ref + " round 1: review " + review1.ID + " blocked (1 high, 0 medium)",
 		ref + " round 2: review " + review2.ID + " passed",
 		ref + " landed on " + branch + " at " + c2[:12],
-		"campaign C-0001 ended: " + ref + " landed",
+		"campaign C-0001 ended: drained; landed 1, dropped 0",
 	} {
 		require.Contains(t, texts, want)
 	}

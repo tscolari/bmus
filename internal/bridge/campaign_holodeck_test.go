@@ -63,14 +63,15 @@ func TestCampaignTriageByCommand(t *testing.T) {
 	hd.addCommand(t)
 
 	db := campaignDB(t, b.home)
-	_, err = db.ExecContext(ctx, `INSERT INTO campaigns (id, repo, base_ref, division, assignee, review_division, created_at)
-		VALUES (?, 'app', 'main', 'eng', 'sorell', 'science', ?)`, testCampaign, time.Now().UTC())
+	_, err = db.ExecContext(ctx, `INSERT INTO campaigns (id, repo, base_ref, division, assignee, review_division, created_at, query)
+		VALUES (?, 'app', 'main', 'eng', 'sorell', 'science', ?, ?)`, testCampaign, time.Now().UTC(),
+		CampaignQuery{Refs: []string{ref}}.JSON())
 	require.NoError(t, err)
 	task := store.TaskWorkflowID(testCampaign, ref)
 	_, err = db.ExecContext(ctx, `INSERT INTO campaign_tasks (campaign_id, ref, workflow_id, max_rounds, branch) VALUES (?, ?, ?, 3, ?)`,
 		testCampaign, ref, task, "campaign/C-0001/1")
 	require.NoError(t, err)
-	require.NoError(t, hd.d.startCampaign(testCampaign))
+	require.NoError(t, hd.d.startCampaign(testCampaign, 1))
 
 	triage := func(round int) store.Hail {
 		var h store.Hail
