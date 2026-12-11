@@ -274,7 +274,8 @@ func TestCampaignPickPastOffer(t *testing.T) {
 // Plan Verification 5: Command's pick is acted on only after its
 // countermand window, and a captain's countermand inside the window is
 // what the campaign acts on. Command's decision is written as decideCommand
-// would store it, since the fake beams carry no Command.
+// would store it, with the plan's 8s window, since the fake beams carry
+// no Command.
 func TestCampaignIntakeCountermandWindow(t *testing.T) {
 	t.Parallel()
 	g := newIntakeRig(t, campaignOpts{})
@@ -285,7 +286,7 @@ func TestCampaignIntakeCountermandWindow(t *testing.T) {
 	wf := store.CampaignWorkflowID(id, 1)
 
 	h, _ := g.waitPick(1)
-	until := time.Now().Add(3 * time.Second).UTC()
+	until := time.Now().Add(8 * time.Second).UTC() // the plan's window
 	_, err := campaignDB(t, g.home).ExecContext(t.Context(), `UPDATE hails SET status = 'decided', decision = '[1]',
 		decided_by = ?, original_decided_by = ?, decided_at = ?, countermand_until = ? WHERE id = ?`, comms.DecidedByCommand,
 		comms.DecidedByCommand, time.Now().UTC(), until, h.ID)
@@ -491,5 +492,63 @@ func TestCampaignGenerations(t *testing.T) {
 	require.Empty(t, workflows(t, g.d, store.CampaignWorkflowID(id, 4)))
 	require.Equal(t, 1, g.countText("campaign C-0001 continues as generation 2"))
 	require.Equal(t, 1, g.countText("campaign C-0001 continues as generation 3"))
+	require.Contains(t, g.texts(), "campaign C-0001 ended: drained; landed 1, dropped 0")
+}
+
+// Plan Verification 6: a task that lands while its campaign hands over,
+// with generation 2 stopped right after its next-generation and before
+// its child's start, tells nobody: the row names generation 3, which
+// isn't running yet. Generation 3's first pass reads the landed task and
+// ends the campaign drained, with hour-long rechecks.
+func TestCampaignTaskEndsDuringHandover(t *testing.T) {
+	t.Parallel()
+	var hooks atomic.Int32
+	reached, release := make(chan struct{}), make(chan struct{})
+	g := newIntakeRig(t, campaignOpts{passes: 3, recheck: time.Hour, campaignHook: func(ctx context.Context, step string) {
+		if step != "next-generation" || hooks.Add(1) != 2 {
+			return
+		}
+		close(reached)
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	}})
+	id := g.startIntake(CampaignQuery{Refs: []string{g.ref}}, 1, "")
+	c1 := g.work(g.waitOrder("r1:work").ID, "sorell", g.base)
+	g.reviewDone(g.waitOrder("r1:review").ID, "tuvok", c1, verdictOf())
+	h, _ := g.landHail()
+
+	wake := func(gen int) {
+		t.Helper()
+		wf := store.CampaignWorkflowID(id, gen)
+		for i := range 2 {
+			g.waitSteps(wf, "intake", i+1)
+			require.NoError(t, g.d.notifyCampaign(t.Context(), id, campaignWake{Kind: wakeIssuesFiled}))
+		}
+	}
+	wake(1)
+	require.Equal(t, CampaignResult{Continued: 2}, g.campaignResult(store.CampaignWorkflowID(id, 1)))
+	wake(2)
+	<-reached
+	require.Equal(t, 3, g.campaignRow(id).Generation)
+
+	g.answer(h.ID, "land")
+	require.Equal(t, TaskResult{State: store.TaskLanded}, func() TaskResult {
+		th, err := dbos.RetrieveWorkflow[TaskResult](g.d.dbos, g.task)
+		require.NoError(t, err)
+		res, err := th.GetResult(dbos.WithHandleTimeout(60 * time.Second))
+		require.NoError(t, err)
+		return res
+	}())
+	gen3 := store.CampaignWorkflowID(id, 3)
+	require.Empty(t, workflows(t, g.d, gen3), "the task's end found no generation 3 to wake")
+	close(release)
+
+	require.Eventually(t, func() bool { return len(workflows(t, g.d, gen3)) == 1 }, 30*time.Second, 20*time.Millisecond)
+	res := g.campaignResult(gen3)
+	require.Equal(t, campaignEndDrained, res.Ended)
+	require.Equal(t, map[string]string{g.ref: store.TaskLanded}, res.Tasks)
+	require.Equal(t, 1, g.steps(gen3, "intake"), "generation 3's first pass ends it")
 	require.Contains(t, g.texts(), "campaign C-0001 ended: drained; landed 1, dropped 0")
 }
