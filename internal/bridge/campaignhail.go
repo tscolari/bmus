@@ -34,6 +34,13 @@ import (
 // (campaignTriageKey, campaignStallKey, campaignLandKey) and waits for the
 // decision it acts on (raiseCampaignHail). It reads the stored decision
 // back with parseCampaignTriage or parseCampaignChoice.
+//
+// A query campaign's workflow (#206) raises campaign_pick to fill its free
+// slots (#204, spec/campaigns-stage-4-plan-2026-12-10.md section 5): it
+// builds the hail (campaignPickHail), raises it under campaignPickKey and
+// reads the chosen candidates back with readCampaignPick. Its question
+// carries counts and option words only, and its answer names candidates
+// by number, so neither carries a ref or a title.
 
 // Campaign hail options.
 const (
@@ -42,6 +49,8 @@ const (
 	campaignDrop  = "drop"
 	campaignLand  = "land"
 	campaignRetry = "retry"
+	campaignPick  = "pick"
+	campaignNone  = "none"
 )
 
 var (
@@ -54,6 +63,10 @@ var (
 	// campaignHeadlessOptions are a campaign_stalled hail's options when
 	// the task has no head to land.
 	campaignHeadlessOptions = []string{campaignRetry, campaignDrop}
+	// campaignPickOptions are a campaign_pick hail's options. Option 0,
+	// pick, is the default_option a captain timeout would pick: the first
+	// free candidates in rank order.
+	campaignPickOptions = []string{campaignPick, campaignNone}
 )
 
 // Caps on what a campaign hail's context carries, in bytes.
@@ -80,6 +93,18 @@ const (
 	maxCampaignTightReason = 512
 	// maxCampaignNote caps the note a stalled or land decision may carry.
 	maxCampaignNote = 2 << 10
+	// maxPickCandidates is how many candidates a pick offers; the context's
+	// omitted counts the rest.
+	maxPickCandidates = 50
+	// maxPickBody caps each candidate's body; it halves while the context
+	// outgrows maxConsultContext (fitCampaignCandidates).
+	maxPickBody = 1 << 10
+	// maxPickLabel caps each label: GitHub allows 50 characters, up to
+	// 200 bytes. In fitCampaignCandidates' tight pass each candidate keeps
+	// maxPickTightLabels labels, each cut to maxPickTightLabel bytes.
+	maxPickLabel       = 200
+	maxPickTightLabels = 1
+	maxPickTightLabel  = 50
 )
 
 // campaignTriageKey, campaignStallKey and campaignLandKey are the raise
@@ -90,6 +115,9 @@ func campaignTriageKey(round int) string { return "r" + strconv.Itoa(round) }
 func campaignStallKey(n int) string      { return "stall-" + strconv.Itoa(n) }
 func campaignLandKey(n int) string       { return "land-" + strconv.Itoa(n) }
 
+// campaignPickKey is the raise key of a campaign generation's nth pick.
+func campaignPickKey(n int) string { return "pick-" + strconv.Itoa(n) }
+
 // isCampaignHail reports whether h is a campaign hail a bridge workflow
 // raised, whose decisions checkCampaignAnswer checks.
 func isCampaignHail(h store.Hail) bool {
@@ -97,7 +125,7 @@ func isCampaignHail(h store.Hail) bool {
 		return false
 	}
 	switch h.Category {
-	case regs.CategoryCampaignTriage, regs.CategoryCampaignStalled, regs.CategoryCampaignLand:
+	case regs.CategoryCampaignTriage, regs.CategoryCampaignStalled, regs.CategoryCampaignLand, regs.CategoryCampaignPick:
 		return true
 	}
 	return false
@@ -329,6 +357,156 @@ func campaignLandHail(c CampaignLandContext) (store.Hail, error) {
 		oneLine(c.Task), oneLine(c.Campaign), oneLine(c.Head), shortCommit(c.HeadCommit), oneLine(c.Branch), oneLine(c.Repo),
 		c.CommitCount, plural(c.CommitCount, "commit"), shortCommit(c.ReviewBase), how)
 	return store.Hail{Category: regs.CategoryCampaignLand, Question: q, Options: campaignLandOptions, Context: raw}, nil
+}
+
+// CampaignCandidate is a ready issue a campaign_pick offers, numbered
+// from 1 (N) in rank order. Title, Labels and Body are tracker text.
+// Blocks counts the waiting issues of the listing it blocks, and
+// Unreviewed marks an issue labelled bmus:unreviewed.
+type CampaignCandidate struct {
+	N          int      `json:"n"`
+	Ref        string   `json:"ref"`
+	Title      string   `json:"title"`
+	Labels     []string `json:"labels"`
+	Blocks     int      `json:"blocks"`
+	Unreviewed bool     `json:"unreviewed"`
+	Body       string   `json:"body"`
+}
+
+// CampaignInFlight is a task of the campaign holding a slot, in a
+// campaign_pick's context: its ref, issue title, state and round.
+type CampaignInFlight struct {
+	Ref   string `json:"ref"`
+	Title string `json:"title"`
+	State string `json:"state"`
+	Round int    `json:"round"`
+}
+
+// CampaignPickContext is a campaign_pick hail's context: the campaign,
+// its repo, its free slots, the candidates offered in rank order and how
+// many ready issues were left out (Omitted), the tasks holding slots and
+// how many issues wait on blockers.
+type CampaignPickContext struct {
+	Campaign   string              `json:"campaign"`
+	Repo       string              `json:"repo"`
+	Free       int                 `json:"free"`
+	Candidates []CampaignCandidate `json:"candidates"`
+	Omitted    int                 `json:"omitted"`
+	InFlight   []CampaignInFlight  `json:"in_flight"`
+	Waiting    int                 `json:"waiting"`
+}
+
+// campaignPickHail builds the campaign_pick hail for c, whose Candidates
+// are every ready issue in rank order. The first maxPickCandidates are
+// numbered from 1 and offered, and Omitted grows by the rest. Titles,
+// labels and bodies are made one line and cut, and the context is fitted
+// to maxConsultContext (fitCampaignCandidates), which can offer fewer
+// still; the question counts the candidates offered in the end. Raise it under
+// campaignPickKey(n) for the generation's nth pick.
+//
+// The question: "Pick up to 2 of 7 ready issues for campaign C-0001:
+// answer pick to take the first 2 as listed, none to take nothing now,
+// or a JSON list of issue numbers, such as [3, 1]." It carries counts and
+// option words only: refs and titles are free text a captain_only rule
+// could match, and the context names them.
+func campaignPickHail(c CampaignPickContext) (store.Hail, error) {
+	if c.Campaign == "" || c.Repo == "" {
+		return store.Hail{}, errors.New("a campaign_pick hail needs its campaign and repo")
+	}
+	if c.Free < 1 {
+		return store.Hail{}, fmt.Errorf("a campaign_pick hail needs a free slot (free %d)", c.Free)
+	}
+	if len(c.Candidates) == 0 {
+		return store.Hail{}, errors.New("a campaign_pick hail needs a candidate")
+	}
+	if c.Omitted < 0 || c.Waiting < 0 {
+		return store.Hail{}, fmt.Errorf("omitted %d and waiting %d must not be negative", c.Omitted, c.Waiting)
+	}
+	refs := map[string]bool{}
+	for _, cd := range c.Candidates {
+		if cd.Ref == "" || refs[cd.Ref] {
+			return store.Hail{}, fmt.Errorf("candidate ref %q is empty or offered twice", cd.Ref)
+		}
+		refs[cd.Ref] = true
+	}
+	all, omitted := len(c.Candidates), c.Omitted
+	offered := c.Candidates[:min(all, maxPickCandidates)]
+	inFlight := make([]CampaignInFlight, 0, len(c.InFlight))
+	for _, f := range c.InFlight {
+		f.Title = clip(oneLine(f.Title), maxCampaignTitle)
+		inFlight = append(inFlight, f)
+	}
+	raw, n, err := fitCampaignCandidates(offered, func(cs []CampaignCandidate, tight bool) ([]byte, error) {
+		c.Candidates, c.InFlight, c.Omitted = cs, inFlight, omitted+all-len(cs)
+		if tight {
+			c.InFlight = make([]CampaignInFlight, 0, len(inFlight))
+			for _, f := range inFlight {
+				f.Title = clip(f.Title, maxCampaignTightTitle)
+				c.InFlight = append(c.InFlight, f)
+			}
+		}
+		return encodeContext(c)
+	})
+	if err != nil {
+		return store.Hail{}, err
+	}
+	k := min(c.Free, n)
+	first := "the first " + strconv.Itoa(k)
+	if k == 1 {
+		first = "the first"
+	}
+	q := fmt.Sprintf("Pick up to %d of %d ready %s for campaign %s: answer pick to take %s as listed, "+
+		"none to take nothing now, or a JSON list of issue numbers, such as [3, 1].",
+		k, n, plural(n, "issue"), oneLine(c.Campaign), first)
+	return store.Hail{Category: regs.CategoryCampaignPick, Question: q, Options: campaignPickOptions, Context: raw}, nil
+}
+
+// fitCampaignCandidates numbers cs from 1 and encodes the context build
+// makes of them, within maxConsultContext so Command reads all of it, as
+// fitCampaignFindings does: each title is made one line and cut to
+// maxCampaignTitle, each label to one line of maxPickLabel bytes, and
+// each body to one line cut to maxPickBody, halving the cap while the
+// context is too long. With empty bodies a tight pass (build's tight)
+// cuts each title to maxCampaignTightTitle and keeps the first
+// maxPickTightLabels labels, each cut to maxPickTightLabel, and build
+// cuts its own titles. While the tight context is still too long, the
+// last candidate is left out, down to one; build counts what it leaves
+// out. It returns the context and how many candidates it offers; one
+// candidate that still doesn't fit is encoded as it is.
+func fitCampaignCandidates(cs []CampaignCandidate, build func(cs []CampaignCandidate, tight bool) ([]byte, error)) ([]byte, int, error) {
+	tight := false
+	for cut := maxPickBody; ; cut /= 2 {
+		out := make([]CampaignCandidate, 0, len(cs))
+		for i, cd := range cs {
+			labels := make([]string, 0, len(cd.Labels))
+			for _, l := range cd.Labels {
+				labels = append(labels, clip(oneLine(l), maxPickLabel))
+			}
+			cd.N, cd.Labels = i+1, labels
+			cd.Title, cd.Body = clip(oneLine(cd.Title), maxCampaignTitle), clip(oneLine(cd.Body), cut)
+			if tight {
+				cd.Title, cd.Labels = clip(cd.Title, maxCampaignTightTitle), cd.Labels[:min(len(cd.Labels), maxPickTightLabels)]
+				for j, l := range cd.Labels {
+					cd.Labels[j] = clip(l, maxPickTightLabel)
+				}
+			}
+			out = append(out, cd)
+		}
+		raw, err := build(out, tight)
+		if err != nil || len(raw) <= maxConsultContext {
+			return raw, len(out), err
+		}
+		if cut == 0 && tight {
+			for len(raw) > maxConsultContext && len(out) > 1 && err == nil {
+				out = out[:len(out)-1]
+				raw, err = build(out, true)
+			}
+			return raw, len(out), err
+		}
+		if cut == 0 {
+			tight, cut = true, 1 // one more pass at cut 0
+		}
+	}
 }
 
 // plural is word, with an s unless n is 1.
@@ -642,6 +820,103 @@ func orList(words []string) string {
 	return strings.Join(words[:len(words)-1], ", ") + " or " + words[len(words)-1]
 }
 
+// campaignPicked is a campaign_pick decision: the candidate numbers to
+// start, in the answer's order. Empty takes nothing.
+type campaignPicked []int
+
+// option is p's option: pick (0), or none (1) when it takes nothing.
+func (p campaignPicked) option() int {
+	if len(p) == 0 {
+		return 1
+	}
+	return 0
+}
+
+// normal is p's normal form: none, or the JSON list in the answer's
+// order, [3,1]. A pick answered with the option word is stored as the
+// list it resolved to, so a reader needs only the decision and the
+// candidates.
+func (p campaignPicked) normal() string {
+	if len(p) == 0 {
+		return campaignNone
+	}
+	raw, _ := json.Marshal([]int(p)) // a list of ints always encodes
+	return string(raw)
+}
+
+// parseCampaignPick reads a campaign_pick decision for n candidates,
+// numbered from 1, and free slots. pick alone, in any case, takes the
+// first min(free, n) candidates; none takes nothing. Otherwise the
+// decision is one JSON list (a ``` fence around it is taken off) of plain
+// integers from 1 to n, each at most once and at most free of them, read
+// token by token. An empty list takes nothing. The normal form it
+// returns parses back to the same decision.
+func parseCampaignPick(decision string, n, free int) (campaignPicked, error) {
+	s := unfence(decision)
+	switch strings.ToLower(s) {
+	case campaignPick:
+		p := make(campaignPicked, 0, min(free, n))
+		for i := range min(free, n) {
+			p = append(p, i+1)
+		}
+		return p, nil
+	case campaignNone:
+		return campaignPicked{}, nil
+	}
+	dec := json.NewDecoder(strings.NewReader(s))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('[') {
+		return nil, errors.New("not pick, none or a JSON list")
+	}
+	p := campaignPicked{}
+	for dec.More() {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return nil, err
+		}
+		k := string(bytes.TrimSpace(raw))
+		num, err := strconv.Atoi(k)
+		if !findingNumberRE.MatchString(k) || err != nil || num > n {
+			return nil, fmt.Errorf("%s is not an issue number from 1 to %d", k, n)
+		}
+		if slices.Contains(p, num) {
+			return nil, fmt.Errorf("%d named twice", num)
+		}
+		p = append(p, num)
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, errors.New("more than one JSON value")
+	}
+	if len(p) > free {
+		return nil, fmt.Errorf("%d issues named for %d free %s", len(p), free, plural(free, "slot"))
+	}
+	return p, nil
+}
+
+// readCampaignPick reads decided campaign_pick hail h: its context and
+// the candidate numbers its decision starts, in the decision's order
+// (parseCampaignPick over the context's candidates and free slots). A
+// decision stored by policy, such as a captain timeout's default_option,
+// is the option word itself, and pick reads as the first free candidates
+// in rank order. A hail that closed undecided picks nothing. An error
+// means the context or the decision does not parse.
+func readCampaignPick(h store.Hail) (CampaignPickContext, []int, error) {
+	var c CampaignPickContext
+	if err := json.Unmarshal(h.Context, &c); err != nil {
+		return CampaignPickContext{}, nil, fmt.Errorf("hail %s: campaign_pick context: %w", h.ID, err)
+	}
+	if h.Status != store.HailDecided {
+		return c, nil, nil
+	}
+	p, err := parseCampaignPick(h.Decision, len(c.Candidates), c.Free)
+	if err != nil {
+		return c, nil, fmt.Errorf("hail %s: decision %.80q: %w", h.ID, h.Decision, err)
+	}
+	return c, p, nil
+}
+
 // checkCampaignAnswer checks a decision on campaign hail h against the
 // hail's context and options (AnswerHail for the captain, CountermandHail,
 // and decideCommand beside regs.CheckAnswer for Command): decision, or
@@ -652,6 +927,9 @@ func orList(words []string) string {
 //     stored as campaignTriage.normal, the option of its largest list.
 //   - campaign_stalled and campaign_land: parseCampaignChoice over the
 //     hail's options, stored as campaignChoice.normal.
+//   - campaign_pick: parseCampaignPick over the context's candidates and
+//     free slots, stored as campaignPicked.normal: none with option 1, or
+//     the list, pick resolved to its numbers, with option 0.
 //
 // An option given with a decision that doesn't match it, or a decision
 // that doesn't parse, is a bad request saying what the hail takes.
@@ -685,6 +963,17 @@ func checkCampaignAnswer(h store.Hail, decision string, option *int) (string, *i
 				h.ID, err, orList(h.Options))
 		}
 		normal, opt = c.normal(), slices.Index(h.Options, c.Option)
+	case regs.CategoryCampaignPick:
+		var c CampaignPickContext
+		if err := json.Unmarshal(h.Context, &c); err != nil {
+			return "", nil, fmt.Errorf("hail %s: campaign_pick context: %w", h.ID, err)
+		}
+		p, err := parseCampaignPick(decision, len(c.Candidates), c.Free)
+		if err != nil {
+			return "", nil, badRequest("hail %s: %s; answer pick, none, or a JSON list of at most %d issue numbers from 1 to %d, "+
+				"each named once", h.ID, err, min(c.Free, len(c.Candidates)), len(c.Candidates))
+		}
+		normal, opt = p.normal(), p.option()
 	default:
 		return "", nil, fmt.Errorf("hail %s: %s is not a campaign hail", h.ID, h.Category)
 	}

@@ -129,7 +129,7 @@ func TestClassifyBridgeHail(t *testing.T) {
 	t.Parallel()
 	def := defaultRegs(t)
 	alert := loadRegsText(t, "captain_only:\n  - alert: yellow\n")
-	pick := store.Hail{Category: "campaign_pick", Question: "Which task next?", Options: []string{"a", "b"}}
+	pick := store.Hail{Category: "bridge_choice", Question: "Which task next?", Options: []string{"a", "b"}}
 	triage := store.Hail{Category: categoryFindingsTriage, Question: "Triage 3 findings from ORD-0001."}
 	review := store.Hail{Category: regs.CategoryTrackerReview, Question: "Review 3 issues?", Options: []string{"keep", "discard"}}
 	for _, tc := range []struct {
@@ -392,7 +392,7 @@ func TestCountermandBridgeHail(t *testing.T) {
 	require.NoError(t, err)
 	requirePending(t, hd.d, raiser)
 
-	id, err := hd.d.store.InsertBridgeHail(ctx, store.Hail{DeliverTo: raiser, Category: "campaign_pick", Question: "Which next?",
+	id, err := hd.d.store.InsertBridgeHail(ctx, store.Hail{DeliverTo: raiser, Category: "bridge_choice", Question: "Which next?",
 		Options: []string{"a", "b"}}, store.LogEntry{Kind: logHail, Text: "raised"})
 	require.NoError(t, err)
 	until, conf := time.Now().Add(time.Hour), 0.9
@@ -454,7 +454,7 @@ func TestCloseBridgeHailRaiserDone(t *testing.T) {
 	}
 	before := sent()
 
-	for _, category := range []string{regs.CategoryTrackerReview, "campaign_pick"} {
+	for _, category := range []string{regs.CategoryTrackerReview, "bridge_choice"} {
 		id, err := hd.d.store.InsertBridgeHail(ctx, store.Hail{DeliverTo: raiser, Category: category, Question: "?",
 			Options: reviewOptions}, store.LogEntry{Kind: logHail, Text: "raised"})
 		require.NoError(t, err)

@@ -104,7 +104,7 @@ func TestHailsReviewCLI(t *testing.T) {
 			Options: []string{"keep", "discard"}, Context: reviewContext(t)},
 		{DeliverTo: "findings/ORD-0002", Category: regs.CategoryTrackerReview, Question: "Review 2 issues?",
 			Options: []string{"keep", "discard"}, Context: reviewContext(t)},
-		{DeliverTo: "raiser/pick", Category: "campaign_pick", Question: "Which?", Options: []string{"a", "b"}},
+		{DeliverTo: "raiser/pick", Category: "bridge_choice", Question: "Which?", Options: []string{"a", "b"}},
 	} {
 		_, err := st.InsertBridgeHail(ctx, h, store.LogEntry{Kind: "hail", Text: "raised"})
 		require.NoError(t, err)
@@ -137,7 +137,7 @@ func TestHailsReviewCLI(t *testing.T) {
 		require.Contains(t, fail("hails", "review", "H-0001", "--restore", blank), "--restore needs a key")
 	}
 	require.Contains(t, fail("hails", "answer", "H-0001", "--decision", "discard ,"), "discard names no ref")
-	require.Contains(t, fail("hails", "review", "H-0003", "--keep"), "hail H-0003 is campaign_pick, not a findings review (tracker_review)")
+	require.Contains(t, fail("hails", "review", "H-0003", "--keep"), "hail H-0003 is bridge_choice, not a findings review (tracker_review)")
 	require.Contains(t, fail("hails", "review", "H-0009"), "no hail H-0009")
 	require.Contains(t, fail("hails", "answer", "H-0001", "--decision", "maybe"), `"maybe" is not keep, discard or restore`)
 

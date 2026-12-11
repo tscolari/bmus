@@ -60,11 +60,15 @@ const CategoryTrackerReview = "tracker_review"
 // Command unless regs.yaml lists it. CategoryCampaignStalled asks what to
 // do with a stalled task; the default regs.yaml lists it under
 // captain_only. CategoryCampaignLand asks to push a task's branch, and
-// is fixed to the captain (CaptainFixed).
+// is fixed to the captain (CaptainFixed). CategoryCampaignPick (#204,
+// spec/campaigns-stage-4-plan-2026-12-10.md section 5), raised by a
+// query campaign's workflow, asks which ready issues fill its free slots,
+// and goes to Command unless regs.yaml lists it.
 const (
 	CategoryCampaignTriage  = "campaign_triage"
 	CategoryCampaignStalled = "campaign_stalled"
 	CategoryCampaignLand    = "campaign_land"
+	CategoryCampaignPick    = "campaign_pick"
 )
 
 // captainFixed are the categories only the captain answers, whatever
