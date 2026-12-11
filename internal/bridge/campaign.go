@@ -21,9 +21,9 @@ import (
 )
 
 // The campaign workflows (#184, spec/campaigns-stage-3-plan-2026-11-16.md
-// sections 5 and 6). campaign/<id> starts one task workflow,
-// campaign/<id>/task/<ref>, waits for it to end and ends the campaign.
-// The task drives its tracker item through rounds: a work order (a fix
+// sections 5 and 6). The campaign's own workflow is the intake loop
+// (campaignloop.go, #206), which starts a task workflow,
+// campaign/<id>/task/<ref>, per issue it takes. The task drives its tracker item through rounds: a work order (a fix
 // order after round 1), then a review by a crew member who never worked
 // on the task, its medium findings triaged through campaign_triage, and
 // its lows and filed mediums written as findings for findings/<review>.
